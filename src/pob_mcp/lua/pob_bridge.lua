@@ -432,9 +432,34 @@ local build = mainObject.main.modes["BUILD"]
 -- Helpers
 -- ===========================================================================
 
+-- PoB swallows an error raised inside a frame and only shows it in its popup (promptMsg).
+local function runFrame()
+	mainObject.promptMsg = nil
+	runCallback("OnFrame")
+	local popup = mainObject.promptMsg
+	if popup then
+		mainObject.promptMsg = nil
+		local message = StripEscapes(popup):gsub("^Error:%s*", ""):gsub("\n[^\n]*\nPress Enter.*$", "")
+		error(message, 0)
+	end
+end
+
 local function refreshBuild()
 	build.buildFlag = true
-	runCallback("OnFrame")
+	runFrame()
+end
+
+-- Opens a build from its XML (or a blank one). A failure leaves PoB unusable: the Python
+-- side kills the engine when it sees this message.
+local function openBuild(name, xml)
+	mainObject.main:SetMode("BUILD", false, name, xml)
+	local ok, err = pcall(runFrame)
+	build = mainObject.main.modes["BUILD"]
+	-- PoB closes a build it cannot read, and the switch to the build list is deferred.
+	if not ok or mainObject.main.newMode or mainObject.main.mode ~= "BUILD"
+		or not (build.calcsTab and build.calcsTab.mainOutput) then
+		error("could not load the build: " .. tostring(err or "PoB closed it without a reason"), 0)
+	end
 end
 
 local function ensureBuildLoaded()
@@ -732,9 +757,7 @@ methods.ping = function()
 end
 
 methods.new_build = function(params)
-	mainObject.main:SetMode("BUILD", false, (params and params.name) or "New Build")
-	runCallback("OnFrame")
-	build = mainObject.main.modes["BUILD"]
+	openBuild((params and params.name) or "New Build")
 	return { ok = true }
 end
 
@@ -742,10 +765,7 @@ methods.load_build_xml = function(params)
 	if not params or not params.xml or params.xml == "" then
 		error("params.xml is required", 0)
 	end
-	mainObject.main:SetMode("BUILD", false, params.name or "", params.xml)
-	runCallback("OnFrame")
-	build = mainObject.main.modes["BUILD"]
-	ensureBuildLoaded()
+	openBuild(params.name or "", params.xml)
 	return { ok = true }
 end
 
@@ -1004,10 +1024,23 @@ methods.select_class = function(params)
 			if not classId or not build.spec.tree.classes[classId] then
 				error("unknown class id " .. tostring(params.classId), 0)
 			end
+		end
+		-- every id is checked before the spec changes
+		local classId = tonumber(params.classId) or build.spec.curClassId
+		local ascendId = tonumber(params.ascendClassId)
+		if params.ascendClassId ~= nil and not (ascendId and build.spec.tree.classes[classId].classes[ascendId]) then
+			error("unknown ascendancy id " .. tostring(params.ascendClassId), 0)
+		end
+		local secondaryId = tonumber(params.secondaryAscendClassId)
+		if params.secondaryAscendClassId ~= nil and secondaryId ~= 0
+			and not (secondaryId and (build.spec.tree.alternate_ascendancies or { })[secondaryId]) then
+			error("unknown secondary ascendancy id " .. tostring(params.secondaryAscendClassId), 0)
+		end
+		if params.classId ~= nil then
 			build.spec:SelectClass(classId)
 		end
 		if params.ascendClassId ~= nil then
-			build.spec:SelectAscendClass(tonumber(params.ascendClassId))
+			build.spec:SelectAscendClass(ascendId)
 		end
 		if params.secondaryAscendClassId ~= nil then
 			build.spec:SelectSecondaryAscendClass(tonumber(params.secondaryAscendClassId))
@@ -1529,8 +1562,11 @@ methods.analyze_build = function(params)
 		local cost = #node.path
 		local before = { }
 		for id in pairs(spec.allocNodes) do before[id] = true end
-		if pcall(function() spec:AllocNode(node) end) then
+		local measured = pcall(function()
+			spec:AllocNode(node)
 			refreshBuild()
+		end)
+		if measured then
 			passives[#passives + 1] = {
 				id = node.id, name = node.dn, type = node.type, cost = cost,
 				stats = lines(node.sd), gains = gains(base, snapshot()),
@@ -1557,8 +1593,9 @@ methods.analyze_build = function(params)
 			if effect and effect.support and gem.enabled ~= false then
 				gem.enabled = false
 				build.skillsTab:ProcessSocketGroup(group)
-				refreshBuild()
-				current[#current + 1] = { index = index, name = gem.gemData.name, gains = gains(base, snapshot()) }
+				if pcall(refreshBuild) then
+					current[#current + 1] = { index = index, name = gem.gemData.name, gains = gains(base, snapshot()) }
+				end
 				gem.enabled = true
 				build.skillsTab:ProcessSocketGroup(group)
 			end
@@ -1608,12 +1645,16 @@ methods.analyze_build = function(params)
 			if not taken then
 				for _, value in ipairs(quest.Stat and { true } or quest.Options or { }) do
 					input[key] = value
-					configTab:BuildModList()
-					refreshBuild()
-					quests[#quests + 1] = {
-						chapter = quest.Description, quest = quest.Info, var = key,
-						option = value == true and json.null or value, gains = gains(base, snapshot()),
-					}
+					local measured = pcall(function()
+						configTab:BuildModList()
+						refreshBuild()
+					end)
+					if measured then
+						quests[#quests + 1] = {
+							chapter = quest.Description, quest = quest.Info, var = key,
+							option = value == true and json.null or value, gains = gains(base, snapshot()),
+						}
+					end
 				end
 				input[key] = was
 				configTab:BuildModList()
@@ -1627,14 +1668,16 @@ methods.analyze_build = function(params)
 			for _, option in ipairs(#options > 0 and options or { json.null }) do
 				local before = { }
 				for id in pairs(spec.allocNodes) do before[id] = true end
-				pcall(function()
+				local measured = pcall(function()
 					spec:AllocNode(node)
 					if option ~= json.null then spec:SwitchVariantNode(node.id, option.effectId) end
+					refreshBuild()
 				end)
-				refreshBuild()
-				quests[#quests + 1] = {
-					nodeId = node.id, quest = questNode.dn, option = option, gains = gains(base, snapshot()),
-				}
+				if measured then
+					quests[#quests + 1] = {
+						nodeId = node.id, quest = questNode.dn, option = option, gains = gains(base, snapshot()),
+					}
+				end
 				for id, allocated in pairs(spec.allocNodes) do
 					if not before[id] then spec:DeallocSingleNode(allocated) end
 				end
@@ -1677,6 +1720,7 @@ end
 
 local function findGem(name)
 	local wanted = tostring(name or ""):lower()
+	if wanted == "" then return end
 	local partial
 	for gemId, gemData in pairs(build.data.gems) do
 		local own = (gemData.name or ""):lower()
@@ -1723,18 +1767,22 @@ methods.skills_report = function(base)
 		if gem and group.enabled ~= false then
 			local entry = { group = index, name = gem.gemData.name, level = gem.level, isMain = index == main, slot = group.slot or json.null }
 			build.mainSocketGroup = index
-			refreshBuild()
-			entry.dpsAsMain = math.floor((build.calcsTab.mainOutput[key] or 0) * 10 + 0.5) / 10
-			build.mainSocketGroup = main
-			if index ~= main then
-				group.enabled = false
+			local measured = pcall(function()
 				refreshBuild()
-				entry.lossWithout = gains(snapshot(), base)
+				entry.dpsAsMain = math.floor((build.calcsTab.mainOutput[key] or 0) * 10 + 0.5) / 10
+			end)
+			build.mainSocketGroup = main
+			if measured and index ~= main then
+				group.enabled = false
+				measured = pcall(function()
+					refreshBuild()
+					entry.lossWithout = gains(snapshot(), base)
+					entry.noMeasurableEffect = next(entry.lossWithout) == nil
+				end)
 				group.enabled = true
-				entry.noMeasurableEffect = next(entry.lossWithout) == nil
 			end
 			refreshBuild()
-			report[#report + 1] = entry
+			if measured then report[#report + 1] = entry end
 		end
 	end
 	build.mainSocketGroup = main
@@ -1769,8 +1817,7 @@ methods.compare_skills = function(params)
 			end
 		end
 		build.skillsTab:ProcessSocketGroup(mainGroup)
-		refreshBuild()
-		bare = build.calcsTab.mainOutput[key] or 0
+		if pcall(refreshBuild) then bare = build.calcsTab.mainOutput[key] or 0 end
 		for _, gem in ipairs(disabled) do gem.enabled = true end
 		build.skillsTab:ProcessSocketGroup(mainGroup)
 	end
@@ -2076,8 +2123,10 @@ methods.add_socket_group = function(params)
 		enabled = true,
 		gemList = { },
 	}
-	if params and params.slot then
-		newGroup.slot = params.slot
+	local slot = params and optional(params.slot)
+	if slot then
+		if not build.itemsTab.slots[slot] then error("unknown slot " .. tostring(slot), 0) end
+		newGroup.slot = slot
 	end
 	table.insert(build.skillsTab.socketGroupList, newGroup)
 	if not build.mainSocketGroup or build.mainSocketGroup == 0 then
@@ -2097,6 +2146,14 @@ methods.set_main_skill = function(params)
 	return { ok = true }
 end
 
+local function wholeNumber(name, value, minimum)
+	local number = tonumber(value)
+	if not number or number % 1 ~= 0 or number < minimum then
+		error("invalid " .. name .. " " .. tostring(value) .. "; expected a whole number of at least " .. minimum, 0)
+	end
+	return number
+end
+
 methods.set_gem = function(params)
 	ensureBuildLoaded()
 	if not params or not params.groupIndex or not params.gemIndex then
@@ -2105,8 +2162,10 @@ methods.set_gem = function(params)
 	local group = requireGroup(params.groupIndex)
 	local gem = group.gemList[tonumber(params.gemIndex)]
 	if not gem then error("unknown gem index " .. tostring(params.gemIndex), 0) end
-	if params.level ~= nil then gem.level = tonumber(params.level) end
-	if params.quality ~= nil then gem.quality = tonumber(params.quality) end
+	local level = params.level ~= nil and wholeNumber("level", params.level, 1)
+	local quality = params.quality ~= nil and wholeNumber("quality", params.quality, 0)
+	if level then gem.level = level end
+	if quality then gem.quality = quality end
 	if params.enabled ~= nil then gem.enabled = params.enabled end
 	build.skillsTab:ProcessSocketGroup(group)
 	refreshBuild()
@@ -2119,12 +2178,18 @@ methods.add_gem = function(params)
 		error("params.groupIndex and params.gemId (or params.skillId) are required", 0)
 	end
 	local group = requireGroup(params.groupIndex)
+	if params.gemId and not build.data.gems[params.gemId] then
+		error("unknown gemId " .. tostring(params.gemId), 0)
+	end
+	if params.skillId and not build.data.skills[params.skillId] then
+		error("unknown skillId " .. tostring(params.skillId), 0)
+	end
 	local gemInstance = {
 		nameSpec = params.nameSpec or "",
 		gemId = params.gemId,
 		skillId = params.skillId,
-		level = tonumber(params.level) or 1,
-		quality = tonumber(params.quality) or 0,
+		level = params.level == nil and 1 or wholeNumber("level", params.level, 1),
+		quality = params.quality == nil and 0 or wholeNumber("quality", params.quality, 0),
 		enabled = true,
 	}
 	table.insert(group.gemList, gemInstance)

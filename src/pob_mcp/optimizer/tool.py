@@ -52,9 +52,7 @@ def register(mcp: MCPServer) -> None:
         max_iterations: cap on greedy hill-climbing steps; stops earlier once no candidate move
             improves the score.
         tree_search_radius: only consider tree nodes within this many passive points of the current
-            allocation, purely as a search-cost bound -- not an enforcement of the build's actual
-            available point budget. Review the total point cost of any suggested allocation before
-            committing to it in-game.
+            allocation (a search-cost bound, on top of the points the build has left).
         apply: if false (default), this is a preview: the original build is restored before
             returning -- read the report, then decide. If true, the best build found is left
             loaded when this call returns.
@@ -87,6 +85,7 @@ def register(mcp: MCPServer) -> None:
             "applied": apply,
             "iterationsRun": result.iterations_run,
             "stoppedReason": result.stopped_reason,
+            "candidates": result.candidates,
             "appliedMoves": result.applied_moves,
             "baselineScore": result.baseline_score,
             "finalScore": result.final_score,

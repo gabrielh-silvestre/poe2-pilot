@@ -435,6 +435,53 @@ async def test_it_should_refuse_a_jewel_without_an_allocated_socket(bridge, slot
     assert await _xml(bridge) == before
 
 
+# Hidden slots
+
+CHARM = "Rarity: MAGIC\nThawing Charm\n--------\n"
+CLUB = "Rarity: RARE\nTest Stick\nWooden Club\n--------\n+10 to maximum Life\n"
+
+
+async def test_it_should_replace_the_first_ring_when_a_third_one_is_equipped(bridge):
+    await bridge.call("equip_item_raw", {"text": RING})
+    await bridge.call("equip_item_raw", {"text": RING})
+
+    result = await bridge.call("equip_item_raw", {"text": RING})
+
+    assert result["slot"] == "Ring 1"
+
+
+@pytest.mark.parametrize("text, slot", [(RING, "Ring 3"), (CHARM, "Charm 3")], ids=["third-ring", "charm-over-limit"])
+async def test_it_should_refuse_a_slot_the_build_does_not_have(bridge, text, slot):
+    before = await _xml(bridge)
+
+    await _fails(bridge, "equip_item_raw", {"text": text, "slot": slot})
+
+    assert await _xml(bridge) == before
+
+
+async def test_it_should_not_list_a_slot_the_build_does_not_have(bridge):
+    slots = [s["slot"] for s in (await bridge.call("list_slots"))["slots"]]
+
+    assert "Ring 2" in slots and "Ring 3" not in slots
+
+
+async def test_it_should_accept_the_inactive_weapon_set_when_asked(bridge):
+    result = await bridge.call("equip_item_raw", {"text": CLUB, "slot": "Weapon 1 Swap"})
+
+    assert result["slot"] == "Weapon 1 Swap"
+
+
+@tree_quests_only
+async def test_it_should_refuse_to_remove_a_passive_by_an_option_that_is_not_chosen(bridge):
+    await bridge.call("alloc_node", {"id": TATTOO_NODE, "option": INTELLIGENCE})
+    before = await _xml(bridge)
+    change = {"type": "remove_passive", "node": "Cold Tattoo of Tasalio"}
+
+    await _fails(bridge, "apply_change", {"change": change})
+
+    assert await _xml(bridge) == before
+
+
 # Choice nodes by name
 
 

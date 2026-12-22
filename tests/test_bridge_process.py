@@ -275,7 +275,7 @@ async def test_it_should_report_assumptions_with_a_skill_comparison(tmp_path):
 
         result = await server.call("compare_skills", limit=1)
 
-    assert result["assumptions"] == {"level": 1}
+    assert result["assumptions"]["campaignStage"] == "Endgame (-60%)"
 
 
 async def test_it_should_not_apply_an_optimization_unless_asked(tmp_path):
@@ -285,7 +285,7 @@ async def test_it_should_not_apply_an_optimization_unless_asked(tmp_path):
         result = await server.call("optimize_build", goal="damage", scope=["items"])
 
     assert result["applied"] is False
-    assert result["assumptions"] == {"level": 1}
+    assert result["assumptions"]["campaignStage"] == "Endgame (-60%)"
 
 
 async def test_it_should_not_start_the_engine_to_list_local_builds(tmp_path):

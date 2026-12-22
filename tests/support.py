@@ -44,6 +44,10 @@ if os.environ.get("FAKE_ENGINE_BOOT_ERROR"):
     sys.exit(1)
 
 build = {"xml": "<blank/>", "name": ""}
+ASSUMPTIONS = {
+    "level": 1, "levelAuto": True, "resistancePenalty": -60, "campaignStage": "Endgame (-60%)", "enemy": "No",
+    "mainSkill": None, "mainSkillPart": None, "mainSkillOtherParts": [],
+}
 for line in sys.stdin:
     request = json.loads(line)
     method, params = request["method"], request.get("params") or {}
@@ -68,7 +72,7 @@ for line in sys.stdin:
     elif method == "save_build_code":
         result = {"code": "eNfake"}
     elif method == "get_stats":
-        result = {"stats": {"Life": 100, "TotalDPS": 100, "TotalEHP": 100}, "assumptions": {"level": 1}, "missingFields": []}
+        result = {"stats": {"Life": 100, "TotalDPS": 100, "TotalEHP": 100}, "assumptions": ASSUMPTIONS, "missingFields": []}
     elif method == "get_character":
         result = {"level": 1, "className": "Witch", "buildName": build["name"]}
     elif method == "build_sheet":

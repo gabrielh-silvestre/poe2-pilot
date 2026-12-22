@@ -53,6 +53,9 @@ for line in sys.stdin:
         sys.exit(1)
     if method == "hang":
         time.sleep(30)
+    if method == "load_build_xml" and params["xml"] == os.environ.get("FAKE_ENGINE_REFUSE_XML"):
+        send({"id": request["id"], "error": {"message": "checkpoint refused"}})
+        continue
     result = {"ok": True}
     if method == "new_build":
         build = {"xml": "<new/>", "name": params.get("name") or "New Build"}

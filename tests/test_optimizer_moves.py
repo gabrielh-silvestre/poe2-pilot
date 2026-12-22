@@ -4,10 +4,16 @@ apply() calls the RPC methods it's supposed to."""
 
 from __future__ import annotations
 
+import json
+from contextlib import asynccontextmanager
 from typing import Any, Callable
 
 import pytest
+from mcp import Client
+from mcp.server.mcpserver import MCPServer
 
+from pob_mcp.app_context import AppContext
+from pob_mcp.optimizer import tool
 from pob_mcp.optimizer.engine import optimize
 from pob_mcp.optimizer.moves import generate_gem_moves, generate_item_moves, generate_tree_moves
 
@@ -173,7 +179,8 @@ class SearchBridge:
 
     async def call(self, method: str, params: dict | None = None, timeout: float = 30.0):
         if method == "get_stats":
-            return {"stats": {"Life": 100, "TotalDPS": 100, "TotalEHP": 100}}
+            stats = {"Life": 100, "TotalDPS": 100, "TotalEHP": 100}
+            return {"stats": stats, "assumptions": {}, "missingFields": []}
         if method == "get_tree_state":
             return {"points": {"used": 10, "available": self.available}}
         if method in ("alloc_node", "add_gem", "equip_item_raw"):
@@ -224,3 +231,90 @@ async def test_it_should_drop_tree_moves_the_free_points_cannot_pay(available, t
     tried = await _tried(SearchBridge(nodes, available), ["tree"])
 
     assert [params["id"] for _, params in tried] == tried_ids
+
+
+def _optimizer_server(bridge: SearchBridge) -> MCPServer:
+    class Manager:
+        @asynccontextmanager
+        async def operation(self, mode: str = "read", needs_build: bool = True):
+            yield bridge
+
+    @asynccontextmanager
+    async def lifespan(_):
+        yield AppContext(manager=Manager())
+
+    server = MCPServer("test", lifespan=lifespan)
+    tool.register(server)
+    return server
+
+
+async def _optimize(bridge: SearchBridge, scope: list[str]) -> dict:
+    async with Client(_optimizer_server(bridge)) as client:
+        result = await client.call_tool("optimize_build", {"goal": "damage", "scope": scope})
+
+    assert not result.is_error, result.content[0].text
+    return json.loads(result.content[0].text)
+
+
+async def test_it_should_count_the_tree_moves_cut_by_the_limit():
+    bridge = SearchBridge(MANY_NODES[:50])
+
+    result = await _optimize(bridge, ["tree"])
+
+    assert result["candidates"] == {"tree": {"tried": 40, "available": 50}}
+
+
+async def test_it_should_count_the_supports_cut_by_the_per_gem_limit():
+    bridge = SearchBridge([])
+    gems = [{"index": i, "gemId": f"gem{i}", "level": 1, "quality": 0} for i in (1, 2)]
+    bridge.replies["get_skills"] = {"socketGroups": [{"index": 1, "enabled": True, "gems": gems}]}
+    bridge.replies["list_valid_supports"] = {"supports": [{"gemId": f"s{i}", "name": f"S{i}"} for i in range(20)]}
+
+    result = await _optimize(bridge, ["gems"])
+
+    assert result["candidates"] == {"gems": {"tried": 8, "available": 20}}
+
+
+async def test_it_should_count_the_uniques_cut_by_the_per_slot_limit():
+    uniques = [{"name": f"U{i:02}", "raw": f"u{i}"} for i in range(30)]
+    bridge = SearchBridge([])
+    bridge.replies["list_uniques_for_slot"] = lambda params: {
+        "items": uniques[: params.get("limit", 30)], "total": 30
+    }
+
+    result = await _optimize(bridge, ["items"])
+
+    assert result["candidates"] == {"items": {"tried": 12, "available": 30}}
+
+
+async def test_it_should_count_each_scope_s_moves_cut_by_the_overall_cap():
+    bridge = SearchBridge(MANY_NODES)
+
+    result = await _optimize(bridge, ["tree", "gems", "items"])
+
+    assert result["candidates"] == {
+        "tree": {"tried": 34, "available": 200},
+        "gems": {"tried": 34, "available": 40},
+        "items": {"tried": 12, "available": 12},
+    }
+
+
+async def test_it_should_count_only_tree_moves_within_the_radius_and_the_points_left():
+    nodes = [_node(1, "A", 1), _node(2, "B", 2), _node(3, "C", 3), _node(4, "D", 20)]
+
+    result = await _optimize(SearchBridge(nodes, available=12), ["tree"])
+
+    assert result["candidates"] == {"tree": {"tried": 2, "available": 2}}
+
+
+async def test_it_should_say_that_only_the_tried_candidates_did_not_improve():
+    result = await _optimize(SearchBridge(MANY_NODES[:3]), ["tree"])
+
+    assert result["stoppedReason"] == "no improving move found among the candidates tried"
+
+
+async def test_it_should_no_longer_say_the_point_budget_is_not_enforced():
+    async with Client(_optimizer_server(SearchBridge([]))) as client:
+        [optimizer] = (await client.list_tools()).tools
+
+    assert "not an enforcement" not in " ".join(optimizer.description.split())

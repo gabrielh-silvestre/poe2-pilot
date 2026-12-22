@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 
 import pytest
@@ -187,3 +188,61 @@ async def test_it_should_save_nothing_without_a_data_folder(tmp_path):
     assert tried["savedTo"] is None
     assert "POB_MCP_DATA_DIR" in message
     assert list((tmp_path / "builds").iterdir()) == []
+
+
+POE1_BUILD = (
+    '<PathOfBuilding><Build level="90" className="Witch" targetVersion="3_0" mainSocketGroup="1"/>'
+    '<Tree activeSpec="1"><Spec treeVersion="3_25" classId="3" ascendClassId="1" nodes="100,200"/></Tree>'
+    "<Items/><Skills/></PathOfBuilding>"
+)
+LOAD_FAILURE = re.compile(r"(could not|cannot|can't|failed to)\b.*\bload|load\w*\b.*\bfail", re.IGNORECASE)
+
+
+async def _numbers(server) -> tuple:
+    stats = (await server.call("get_stats", fields=["Life", "Mana"]))["stats"]
+    return stats, await server.call("get_character")
+
+
+@pytest.mark.parametrize("position", ["load_build", "source_a", "source_b"])
+async def test_it_should_refuse_a_build_pob_cannot_open_and_keep_the_current_one(server, folders, position):
+    await server.call("equip_item_raw", item_text=RING)
+    good = folders / "good.xml"
+    good.write_text((await server.call("export_build"))["content"])
+    poe1 = folders / "poe1.xml"
+    poe1.write_text(POE1_BUILD)
+    before = await _numbers(server)
+
+    if position == "load_build":
+        message = await server.error("load_build", source=str(poe1))
+    else:
+        sources = {"source_a": str(good), "source_b": str(good), position: str(poe1)}
+        message = await server.error("compare_builds", **sources)
+
+    assert LOAD_FAILURE.search(message), message
+    assert await _numbers(server) == before
+
+
+async def test_it_should_check_an_idea_s_slot_like_the_setter_does(server):
+    await server.call("try_changes", changes=[])  # the reload a trial ends with rewrites the XML once
+    before = (await server.call("export_build"))["content"]
+
+    [result] = (await server.call("try_changes", changes=[{"type": "skill", "gem": "Fireball", "slot": "Nose"}]))[
+        "results"
+    ]
+
+    assert "Nose" in result["error"]
+    assert (await server.call("export_build"))["content"] == before
+
+
+async def test_it_should_keep_the_engine_healthy_after_a_refused_load(server, folders):
+    good = folders / "healthy.xml"
+    good.write_text((await server.call("export_build"))["content"])
+    poe1 = folders / "poe1.xml"
+    poe1.write_text(POE1_BUILD)
+
+    await server.error("load_build", source=str(poe1))
+
+    await server.call("export_build")
+    await server.call("set_progress", act=2)
+    await server.call("load_build", source=str(good))
+    await server.call("export_build")

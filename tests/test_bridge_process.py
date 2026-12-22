@@ -185,6 +185,48 @@ async def test_it_should_work_on_the_last_checkpoint_after_an_interrupted_call(m
     assert await _state(manager) == {"xml": "<saved/>", "name": "mine"}
 
 
+@pytest.fixture
+async def poisoned(manager, monkeypatch):
+    """A manager whose checkpoint the restarted engine refuses to reload."""
+    monkeypatch.setenv("FAKE_ENGINE_REFUSE_XML", "<poison/>")
+    await _new_build(manager, "poison")
+    with pytest.raises(BridgeError):
+        async with manager.operation() as bridge:
+            await bridge.call("crash")
+    return manager
+
+
+@pytest.mark.parametrize(
+    "method, params", [("new_build", {"name": "fresh"}), ("load_build_xml", {"xml": "<other/>", "name": "other"})]
+)
+async def test_it_should_replace_a_checkpoint_that_cannot_be_reloaded(poisoned, method, params):
+    async with poisoned.operation(mode="change", needs_build=False) as bridge:
+        await bridge.call(method, params)
+
+    assert (await _state(poisoned))["name"] == params["name"]
+
+
+async def test_it_should_keep_refusing_build_work_after_an_engine_only_operation(poisoned):
+    async with poisoned.operation(needs_build=False) as bridge:
+        assert (await bridge.call("state"))["xml"] == "<blank/>"
+
+    with pytest.raises(BridgeError, match="checkpoint refused"):
+        await _state(poisoned)
+
+
+async def test_it_should_keep_the_old_checkpoint_when_the_replacement_fails(poisoned):
+    ran = False
+
+    with pytest.raises((RuntimeError, BridgeError)):
+        async with poisoned.operation(mode="change", needs_build=False):
+            ran = True
+            raise RuntimeError("boom")
+
+    assert ran
+    with pytest.raises(BridgeError, match="checkpoint refused"):
+        await _state(poisoned)
+
+
 def _fake_server(tmp_path, **env):
     source, engine = write_fake_engine(tmp_path)
     return serve(server_env(tmp_path, POB_MCP_SOURCE_DIR=str(source), POB_MCP_LUAJIT=str(engine), **env))

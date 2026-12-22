@@ -211,6 +211,43 @@ async def test_it_should_refuse_an_unknown_main_skill_group(bridge):
     assert (await bridge.call("get_character"))["mainSocketGroup"] == before
 
 
+async def _xml(bridge) -> str:
+    return (await bridge.call("save_build_xml"))["xml"]
+
+
+GEM = {"groupIndex": 1, "level": 20, "quality": 0}
+
+
+@pytest.mark.parametrize(
+    "method, params",
+    [
+        ("add_gem", GEM | {"gemId": "Metadata/Items/Gems/NoSuchGem"}),
+        ("add_gem", GEM | {"skillId": "NoSuchSkill"}),
+        ("add_gem", GEM),
+        ("add_gem", GEM | {"skillId": "FireballPlayer", "level": 0}),
+        ("set_gem", GEM | {"gemIndex": 1, "level": 1.5}),
+        ("set_gem", GEM | {"gemIndex": 1, "quality": -1}),
+        ("select_class", {"classId": 99}),
+        ("select_class", {"ascendClassId": 99}),
+        ("select_class", {"secondaryAscendClassId": 99}),
+        ("add_socket_group", {"slot": "Nose"}),
+    ],
+    ids=[
+        "unknown-gem", "unknown-skill", "no-gem", "level-0", "fractional-level", "negative-quality",
+        "unknown-class", "unknown-ascendancy", "unknown-secondary", "unknown-slot",
+    ],
+)
+async def test_it_should_refuse_bad_input_without_changing_the_build(bridge, method, params):
+    await _add_fireball(bridge)
+    # A reload rewrites parts of the XML once; a rollback by reload must compare equal.
+    await bridge.call("load_build_xml", await bridge.call("save_build_xml"))
+    before = await _xml(bridge)
+
+    await _fails(bridge, method, params)
+
+    assert await _xml(bridge) == before
+
+
 # Quest rewards
 
 

@@ -33,7 +33,7 @@ async def _compare(bridge: BridgeProcess, seconds: float) -> dict:
 
 
 def _measured(result: dict) -> list[dict]:
-    return result["skills"] + result["conditionalCandidates"]
+    return result["candidates"] + result["conditionalCandidates"]
 
 
 @needs_engine
@@ -57,9 +57,10 @@ async def test_it_should_leave_the_build_as_it_was_after_a_partial_comparison(br
 
 @needs_engine
 async def test_it_should_measure_the_same_skills_first_every_time(bridge):
-    short = {s["gemId"] for s in _measured(await _compare(bridge, 1))}
+    # conditionalCandidates keeps only the top few by DPS, so a longer run may push earlier ones out.
+    short = {s["name"] for s in (await _compare(bridge, 2))["candidates"]}
 
-    long = {s["gemId"] for s in _measured(await _compare(bridge, 3))}
+    long = {s["name"] for s in (await _compare(bridge, 4))["candidates"]}
 
     assert short and (short <= long or long <= short)
 
@@ -68,7 +69,7 @@ async def test_it_should_measure_the_same_skills_first_every_time(bridge):
 async def test_it_should_measure_skills_that_share_tags_with_the_main_one_first(bridge):
     measured = _measured(await _compare(bridge, 2))
 
-    unrelated = [s["name"] for s in measured if not MAIN_TAGS & set(s["tags"].split(", "))]
+    unrelated = [s["name"] for s in measured if not MAIN_TAGS & set((s["tags"] or "").split(", "))]
     assert measured and not unrelated
 
 

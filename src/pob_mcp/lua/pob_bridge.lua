@@ -517,16 +517,36 @@ local function partIndex(gem, effect)
 	return index and effect.statSets[index] and index or 1
 end
 
+local function partLabel(set, index)
+	return set.label or "Part " .. index
+end
+
 -- The parts of a gem's skill: the first of its active effects that has more than one.
 local function partsOf(gem)
 	local data = gem.gemData
 	for _, effect in ipairs(data and (data.grantedEffectList or { data.grantedEffect }) or { }) do
 		if not effect.support and effect.statSets and #effect.statSets > 1 then
 			local parts = json.array({ })
-			for index, set in ipairs(effect.statSets) do parts[index] = { index = index, label = set.label } end
+			for index, set in ipairs(effect.statSets) do parts[index] = { index = index, label = partLabel(set, index) } end
 			return parts, partIndex(gem, effect), effect
 		end
 	end
+end
+
+-- PoB hides the slots the build does not have (Ring 3, charm slots above the belt's limit). It
+-- also hides the weapon swap, which does exist; tree jewel sockets go by their allocation.
+local function hiddenSlot(slot)
+	if slot.weaponSet or slot.nodeId then return false end
+	local shown = slot.shown
+	if type(shown) == "function" then shown = shown(slot) end
+	return not shown
+end
+
+-- The item slot of a skill group, nil for none.
+local function groupSlot(value)
+	local slot = optional(value)
+	if slot and not build.itemsTab.slots[slot] then error("unknown slot " .. tostring(slot), 0) end
+	return slot
 end
 
 local function byName(a, b)
@@ -633,7 +653,8 @@ local function assumptions()
 		if effect.statSets and #effect.statSets > 1 then
 			local chosen = partIndex(skill.activeEffect.srcInstance, effect)
 			for index, set in ipairs(effect.statSets) do
-				if index == chosen then part = set.label else otherParts[#otherParts + 1] = set.label end
+				local label = partLabel(set, index)
+				if index == chosen then part = label else otherParts[#otherParts + 1] = label end
 			end
 		end
 	end
@@ -1205,11 +1226,13 @@ methods.list_slots = function()
 		if slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] then
 			itemName = build.itemsTab.items[slot.selItemId].name
 		end
-		slots[#slots + 1] = {
-			slot = slot.slotName,
-			itemId = slot.selItemId or 0,
-			itemName = itemName,
-		}
+		if itemName ~= json.null or not hiddenSlot(slot) then
+			slots[#slots + 1] = {
+				slot = slot.slotName,
+				itemId = slot.selItemId or 0,
+				itemName = itemName,
+			}
+		end
 	end
 	return { slots = slots }
 end
@@ -1965,6 +1988,8 @@ methods.apply_change = function(params)
 		if kind == "passive" then
 			chosen = allocPassive(node, optional(change.option) or namedOption)
 		else
+			-- the chosen option's name is the node's displayed name, so this is another option
+			if namedOption then error(tostring(change.node) .. " is not the chosen option of " .. node.dn, 0) end
 			if not node.alloc then error(node.dn .. " is not allocated", 0) end
 			spec:DeallocNode(node)
 			refreshBuild()
@@ -1978,7 +2003,7 @@ methods.apply_change = function(params)
 		local instance = newGem(gemId, level)
 		local list = build.skillsTab.socketGroupList
 		if kind == "skill" then
-			local group = { label = "", enabled = true, gemList = { instance } }
+			local group = { label = "", enabled = true, slot = groupSlot(change.slot), gemList = { instance } }
 			for _, support in ipairs(change.supports or { }) do
 				local supportId, supportData = findGem(support, true)
 				if not supportId then error("unknown gem " .. tostring(support), 0) end
@@ -2159,7 +2184,7 @@ methods.equip_item_raw = function(params)
 	end
 	local function usable(slot)
 		if item.type == "Jewel" and not slot.nodeId then return false end
-		return not closedSocket(slot) and itemsTab:IsItemValidForSlot(item, slot.slotName)
+		return not closedSocket(slot) and not hiddenSlot(slot) and itemsTab:IsItemValidForSlot(item, slot.slotName)
 	end
 	local validSlots, emptySlot = { }, nil
 	local weaponSet = itemsTab.activeItemSet.weaponSet or 1
@@ -2236,11 +2261,7 @@ methods.add_socket_group = function(params)
 		enabled = true,
 		gemList = { },
 	}
-	local slot = params and optional(params.slot)
-	if slot then
-		if not build.itemsTab.slots[slot] then error("unknown slot " .. tostring(slot), 0) end
-		newGroup.slot = slot
-	end
+	newGroup.slot = groupSlot(params and params.slot)
 	table.insert(build.skillsTab.socketGroupList, newGroup)
 	if not build.mainSocketGroup or build.mainSocketGroup == 0 then
 		build.mainSocketGroup = #build.skillsTab.socketGroupList
@@ -2258,13 +2279,13 @@ local function choosePart(group, wanted)
 	if #sets < 2 then error(effect.name .. " has only one part", 0) end
 	local labels = { }
 	for index, set in ipairs(sets) do
-		if index == tonumber(wanted) or set.label:lower() == tostring(wanted):lower() then
+		if index == tonumber(wanted) or partLabel(set, index):lower() == tostring(wanted):lower() then
 			local gem = skill.activeEffect.srcInstance
 			gem.statSet = gem.statSet or { }
 			gem.statSet[effect.id] = index
 			return
 		end
-		labels[#labels + 1] = index .. " " .. set.label
+		labels[#labels + 1] = index .. " " .. partLabel(set, index)
 	end
 	error("unknown part " .. tostring(wanted) .. " of " .. effect.name .. "; parts: " .. table.concat(labels, ", "), 0)
 end

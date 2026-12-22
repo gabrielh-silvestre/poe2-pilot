@@ -604,8 +604,8 @@ local function budgetWarning(points)
 end
 
 local function pathCost(node)
-	if node.isFreeAllocate then return 0 end
-	return node.path and #node.path or json.null
+	if not node.path then return json.null end
+	return node.isFreeAllocate and 0 or #node.path
 end
 
 -- The choices of a "choice node" (quest rewards on PoB 0.27+), [] for any other node.
@@ -885,7 +885,6 @@ methods.search_tree = function(params)
 	local ascendFilter = params.ascendancyName -- nil = no filter; false/"" = main tree only; a name = just that ascendancy
 	local limit = tonumber(params.limit) or 200
 	local results = json.array({ })
-	local order = { } -- sort key: a free node may report cost 0 and still have no path
 	for id, node in pairs(build.spec.nodes) do
 		local include = true
 		if wantType and node.type ~= wantType then
@@ -923,11 +922,12 @@ methods.search_tree = function(params)
 				ascendancyName = node.ascendancyName or json.null,
 				pathCost = pathCost(node),
 			}
-			order[id] = (node.alloc or node.path) and tonumber(results[#results].pathCost) or math.huge
 		end
 	end
 	table.sort(results, function(a, b)
-		if order[a.id] ~= order[b.id] then return order[a.id] < order[b.id] end
+		local costA = tonumber(a.pathCost) or math.huge
+		local costB = tonumber(b.pathCost) or math.huge
+		if costA ~= costB then return costA < costB end
 		return a.id < b.id
 	end)
 	local total = #results

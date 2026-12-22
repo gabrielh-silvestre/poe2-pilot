@@ -20,6 +20,8 @@ from .goals import make_scorer
 from .moves import Move, generate_gem_moves, generate_item_moves, generate_tree_moves
 
 MAX_CANDIDATES_PER_ITERATION = 80
+MAX_TREE_CANDIDATES = 40
+NO_LIMIT = 100_000
 VALID_SCOPES = {"tree", "gems", "items"}
 
 
@@ -33,6 +35,7 @@ class OptimizeResult:
     applied_moves: list[str]
     iterations_run: int
     stopped_reason: str
+    candidates: dict[str, dict[str, int]]  # per scope, in the last iteration run
 
 
 async def _affordable(bridge: BridgeProcess, moves: list[Move]) -> list[Move]:
@@ -44,21 +47,32 @@ async def _affordable(bridge: BridgeProcess, moves: list[Move]) -> list[Move]:
     return [move for move in moves if move.cost <= left]
 
 
-async def _generate_candidates(bridge: BridgeProcess, scope: list[str], tree_search_radius: int) -> list[Move]:
-    groups: list[list[Move]] = []
+async def _generate_candidates(
+    bridge: BridgeProcess, scope: list[str], tree_search_radius: int
+) -> tuple[list[Move], dict[str, dict[str, int]]]:
+    """The moves to try, and per scope how many of them are tried out of all that exist."""
+    groups: dict[str, list[Move]] = {}
+    available: dict[str, int] = {}
     if "tree" in scope:
-        groups.append(await _affordable(bridge, await generate_tree_moves(bridge, tree_search_radius)))
+        moves = await _affordable(bridge, await generate_tree_moves(bridge, tree_search_radius, limit=NO_LIMIT))
+        available["tree"] = len(moves)
+        groups["tree"] = moves[:MAX_TREE_CANDIDATES]
     if "gems" in scope:
-        groups.append(await generate_gem_moves(bridge))
+        groups["gems"] = await generate_gem_moves(bridge, available=available)
     if "items" in scope:
-        groups.append(await generate_item_moves(bridge))
+        groups["items"] = await generate_item_moves(bridge, available=available)
 
-    candidates = [move for group in groups for move in group]
-    if len(candidates) <= MAX_CANDIDATES_PER_ITERATION:
-        return candidates
-    # One move of each scope in turn, so that no scope is starved by the cap.
-    in_turns = [move for turn in zip_longest(*groups) for move in turn if move is not None]
-    return in_turns[:MAX_CANDIDATES_PER_ITERATION]
+    candidates = [move for group in groups.values() for move in group]
+    if len(candidates) > MAX_CANDIDATES_PER_ITERATION:
+        # One move of each scope in turn, so that no scope is starved by the cap.
+        in_turns = [move for turn in zip_longest(*groups.values()) for move in turn if move is not None]
+        candidates = in_turns[:MAX_CANDIDATES_PER_ITERATION]
+    tried = {id(move) for move in candidates}
+    counts = {
+        name: {"tried": sum(id(move) in tried for move in group), "available": available[name]}
+        for name, group in groups.items()
+    }
+    return candidates, counts
 
 
 async def optimize(
@@ -81,11 +95,12 @@ async def optimize(
     applied: list[str] = []
     stopped_reason = "reached max_iterations"
     iterations_run = 0
+    counts: dict[str, dict[str, int]] = {}
 
     for iteration in range(max_iterations):
         iterations_run = iteration + 1
         snapshot = await bridge.snapshot()
-        candidates = await _generate_candidates(bridge, scope, tree_search_radius)
+        candidates, counts = await _generate_candidates(bridge, scope, tree_search_radius)
 
         if not candidates:
             stopped_reason = "no candidate moves available for the requested scope"
@@ -109,7 +124,7 @@ async def optimize(
                 best_move = move
 
         if best_move is None:
-            stopped_reason = "no further improving move found"
+            stopped_reason = "no improving move found among the candidates tried"
             break
 
         await best_move.apply(bridge)
@@ -126,4 +141,5 @@ async def optimize(
         applied_moves=applied,
         iterations_run=iterations_run,
         stopped_reason=stopped_reason,
+        candidates=counts,
     )

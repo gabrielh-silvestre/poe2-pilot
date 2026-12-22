@@ -51,7 +51,10 @@ mcp = MCPServer(
         "balanced) search over the tree, support gems, and local unique items. price_check and "
         "list_leagues give current-league market prices (poe.ninja) to cost an upgrade. Stats depend "
         "on assumptions (level, resistance penalty, enemy, main skill): check `assumptions`, returned "
-        "with them, and call set_progress to match how far the character is. When equip_item_raw "
+        "with them, and call set_progress to match how far the character is. DPS covers one part "
+        "of the main skill only (assumptions.mainSkillPart and mainSkillOtherParts): for a damage "
+        "over time skill, select that part with set_main_skill before measuring or optimizing. "
+        "When equip_item_raw "
         "returns unrecognisedMods, PoB could not read those mods and the stats ignore them: say so."
     ),
     lifespan=app_lifespan,

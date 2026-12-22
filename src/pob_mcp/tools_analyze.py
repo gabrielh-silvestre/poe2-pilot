@@ -144,7 +144,8 @@ def register(mcp: MCPServer) -> None:
         the highest level its level allows) is measured alone as the main skill, beside the
         current main skill without its supports, so the comparison is fair. Takes about a
         minute; the build is restored afterwards. Use it to suggest a new main skill or to say
-        the current one is the right choice."""
+        the current one is the right choice. Each skill is measured on its default part only
+        (not its damage over time part, for a skill that has one)."""
         async with get_manager(ctx).operation("trial") as bridge:
             assumptions = (await bridge.call("get_stats"))["assumptions"]
             result = await bridge.call("compare_skills", {"limit": limit}, timeout=ANALYSIS_TIMEOUT)

@@ -51,6 +51,9 @@ class BridgeError(ToolError):
     model reads the actual reason instead of a bare "Error executing tool"."""
 
 
+LOAD_FAILED = "could not load the build"  # the message of pob_bridge.lua's openBuild
+
+
 class BridgeProcess:
     def __init__(self, pob: PobInstall, luajit_path: str, zlib_path: str | None = None):
         self._pob = pob
@@ -192,6 +195,10 @@ class BridgeProcess:
                     self._proc.stdin.write(frame.encode("utf-8"))
                     await self._proc.stdin.drain()
                 return await asyncio.wait_for(future, timeout=timeout)
+            except BridgeError as exc:
+                if str(exc).startswith(LOAD_FAILED):
+                    self.kill()  # PoB stays broken after a failed load: the engine is not reused
+                raise
             except asyncio.TimeoutError as exc:
                 self.kill()
                 raise BridgeError(f"timed out after {timeout}s waiting for '{method}'") from exc
@@ -246,6 +253,7 @@ class BridgeManager:
         self._scratch: list[BridgeProcess] = []
         self._operation_lock = asyncio.Lock()
         self._checkpoint: dict[str, str] | None = None
+        self._blank = False  # the engine is running without the checkpoint
 
     @property
     def pob(self) -> PobInstall:
@@ -258,29 +266,36 @@ class BridgeManager:
         async with self._operation_lock:
             if needs_build and self._checkpoint is None:
                 raise BridgeError("no build is loaded; call load_build or new_build first")
-            bridge = await self._ready_primary()
+            bridge = await self._ready_primary(needs_build)
             succeeded = False
             try:
                 yield bridge
                 if mode == "change":
                     self._checkpoint = await bridge.snapshot()
+                    self._blank = False
                 succeeded = True
             finally:
                 if mode == "trial" or (mode == "change" and not succeeded):
                     await self._roll_back(bridge)
 
-    async def _ready_primary(self) -> BridgeProcess:
+    async def _ready_primary(self, needs_build: bool) -> BridgeProcess:
         if self._primary is None:
             self._primary = BridgeProcess(self._pob, self._luajit_path, self._zlib_path)
         bridge = self._primary
-        if not bridge.running:
+        started = not bridge.running
+        if started:
             await bridge.start()
-            if self._checkpoint is not None:
-                try:
-                    await bridge.restore(self._checkpoint)
-                except BaseException:
-                    bridge.kill()  # a blank engine must not pass for the loaded build
-                    raise
+            self._blank = self._checkpoint is not None
+        if self._blank and (started or needs_build):
+            try:
+                await bridge.restore(self._checkpoint)
+                self._blank = False
+            except Exception as exc:
+                if needs_build:
+                    raise  # a blank engine must not pass for the loaded build
+                logger.warning("could not reload the last build, going on without it: %s", exc)
+                if not bridge.running:
+                    await bridge.start()
         return bridge
 
     async def _roll_back(self, bridge: BridgeProcess) -> None:
@@ -288,6 +303,7 @@ class BridgeManager:
             return
         try:
             await bridge.restore(self._checkpoint)
+            self._blank = False
         except Exception as exc:  # noqa: BLE001 - must not hide the operation's own error or result
             logger.warning("could not reload the last build, restarting the engine: %s", exc)
             bridge.kill()

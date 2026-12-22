@@ -33,7 +33,7 @@ async def generate_tree_moves(bridge: BridgeProcess, search_radius: int, limit: 
     space is out of scope for this heuristic search."""
     moves: list[Move] = []
     for node_type in ("Notable", "Keystone"):
-        search = await bridge.call("search_tree", {"type": node_type, "limit": 400, "ascendancyName": False})
+        search = await bridge.call("search_tree", {"type": node_type, "limit": 100_000, "ascendancyName": False})
         for node in search["nodes"]:
             if node["allocated"]:
                 continue
@@ -51,11 +51,15 @@ async def generate_tree_moves(bridge: BridgeProcess, search_radius: int, limit: 
     return moves[:limit]
 
 
-async def generate_gem_moves(bridge: BridgeProcess, supports_per_group: int = 8) -> list[Move]:
+async def generate_gem_moves(
+    bridge: BridgeProcess, supports_per_group: int = 8, available: dict[str, int] | None = None
+) -> list[Move]:
     """Swap-only: replace an existing support gem with another PoB considers
     valid for the group's active skill, at the same level/quality. Skips each
-    group's first gem (assumed to be the active skill itself)."""
+    group's first gem (assumed to be the active skill itself).
+    available["gems"], if asked for, counts the swaps that exist without the per-group limit."""
     moves: list[Move] = []
+    existing = 0
     skills = await bridge.call("get_skills")
     for group in skills["socketGroups"]:
         if not group["enabled"]:
@@ -67,14 +71,14 @@ async def generate_gem_moves(bridge: BridgeProcess, supports_per_group: int = 8)
             if not bridge.running:
                 raise
             continue
-        candidates = valid.get("supports", [])[:supports_per_group]
-        if not candidates:
-            continue
+        supports = valid.get("supports", [])
+        candidates = supports[:supports_per_group]
         for gem in group["gems"][1:]:
             gem_index = gem["index"]
             level = gem.get("level") or 20
             quality = gem.get("quality") or 0
             current_gem_id = gem.get("gemId")
+            existing += sum(support["gemId"] != current_gem_id for support in supports)
             for candidate in candidates:
                 if candidate["gemId"] == current_gem_id:
                     continue
@@ -99,28 +103,36 @@ async def generate_gem_moves(bridge: BridgeProcess, supports_per_group: int = 8)
                         apply=apply,
                     )
                 )
+    if available is not None:
+        available["gems"] = existing
     return sorted(moves, key=lambda m: m.label)
 
 
-async def generate_item_moves(bridge: BridgeProcess, candidates_per_slot: int = 12) -> list[Move]:
+async def generate_item_moves(
+    bridge: BridgeProcess, candidates_per_slot: int = 12, available: dict[str, int] | None = None
+) -> list[Move]:
     """Swap-only: replace an equipped item with another unique from PoB's
     bundled local database that fits the same slot. No trade/market pricing,
     no rare-item crafting search. Jewel sockets are not meaningfully matched
     by this (their slot names don't line up with unique GetPrimarySlot()
     values), so in practice this only produces gear moves -- which is the
-    intended, documented scope."""
+    intended, documented scope.
+    available["items"], if asked for, counts the swaps that exist without the per-slot limit."""
     moves: list[Move] = []
+    existing = 0
     slots = (await bridge.call("list_slots"))["slots"]
     for slot in slots:
         slot_name = slot["slot"]
         current_name = slot.get("itemName")
         try:
-            result = await bridge.call("list_uniques_for_slot", {"slot": slot_name, "limit": candidates_per_slot})
+            result = await bridge.call("list_uniques_for_slot", {"slot": slot_name, "limit": 100_000})
         except Exception:
             if not bridge.running:
                 raise
             continue
-        for candidate in result.get("items", []):
+        uniques = result.get("items", [])
+        existing += sum(unique["name"] != current_name for unique in uniques)
+        for candidate in uniques[:candidates_per_slot]:
             if candidate["name"] == current_name:
                 continue
             raw = candidate["raw"]
@@ -130,4 +142,6 @@ async def generate_item_moves(bridge: BridgeProcess, candidates_per_slot: int = 
                 await bridge.call("equip_item_raw", {"text": raw, "slot": slot_name})
 
             moves.append(Move(label=f"Equip '{name}' in {slot_name}", kind="item", apply=apply))
+    if available is not None:
+        available["items"] = existing
     return sorted(moves, key=lambda m: m.label)

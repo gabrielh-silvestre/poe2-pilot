@@ -142,8 +142,11 @@ def register(mcp: MCPServer) -> None:
     async def compare_skills(ctx: Context, limit: int = 15) -> dict:
         """Which other skills would hit harder: every active skill gem the character can use (at
         the highest level its level allows) is measured alone as the main skill, beside the
-        current main skill without its supports, so the comparison is fair. Takes about a
-        minute; the build is restored afterwards. Use it to suggest a new main skill or to say
+        current main skill without its supports, so the comparison is fair. Can take up to
+        four minutes; the build is restored afterwards. `complete` is true when all `total`
+        skills were measured; otherwise the time ran out after `measured` of them (those
+        sharing the most tags with the main skill go first), so do not treat the current
+        skill as the best one on that basis. Use it to suggest a new main skill or to say
         the current one is the right choice. Each skill is measured on its default part only
         (not its damage over time part, for a skill that has one)."""
         async with get_manager(ctx).operation("trial") as bridge:

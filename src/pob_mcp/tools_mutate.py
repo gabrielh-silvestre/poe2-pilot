@@ -84,11 +84,15 @@ def register(mcp: MCPServer) -> None:
             return {**result, **await key_stats(bridge)}
 
     @mcp.tool()
-    async def set_main_skill(ctx: Context, group_index: int) -> dict:
+    async def set_main_skill(ctx: Context, group_index: int, part: int | str | None = None) -> dict:
         """Set which skill/socket group (1-based index, see get_skills) is used as the main skill
-        for DPS calculations."""
+        for DPS calculations.
+
+        Some skills have several parts (see get_skills `parts`, e.g. a projectile and its damage
+        over time) and DPS covers one part only: for a damage over time skill, select that part
+        (by index or label) before measuring or optimizing. Omit `part` to keep the current one."""
         async with get_manager(ctx).operation("change") as bridge:
-            result = await bridge.call("set_main_skill", {"index": group_index})
+            result = await bridge.call("set_main_skill", {"index": group_index, "part": part})
             return {**result, **await key_stats(bridge)}
 
     @mcp.tool()

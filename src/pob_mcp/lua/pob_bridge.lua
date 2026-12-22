@@ -511,6 +511,24 @@ local function mainActiveSkill(group)
 	return group and group.displaySkillList and group.displaySkillList[group.mainActiveSkill or 1]
 end
 
+-- Some skills have several parts (PoB "stat sets") and PoB calculates one at a time.
+local function partIndex(gem, effect)
+	local index = gem.statSet and gem.statSet[effect.id]
+	return index and effect.statSets[index] and index or 1
+end
+
+-- The parts of a gem's skill: the first of its active effects that has more than one.
+local function partsOf(gem)
+	local data = gem.gemData
+	for _, effect in ipairs(data and (data.grantedEffectList or { data.grantedEffect }) or { }) do
+		if not effect.support and effect.statSets and #effect.statSets > 1 then
+			local parts = json.array({ })
+			for index, set in ipairs(effect.statSets) do parts[index] = { index = index, label = set.label } end
+			return parts, partIndex(gem, effect), effect
+		end
+	end
+end
+
 local function byName(a, b)
 	if a.name ~= b.name then return a.name < b.name end
 	return (a.gemId or a.raw) < (b.gemId or b.raw)
@@ -609,6 +627,16 @@ local function assumptions()
 	local _, enemy = optionInUse("enemyIsBoss")
 	local group = build.skillsTab.socketGroupList[build.mainSocketGroup or 0]
 	local skill = mainActiveSkill(group)
+	local part, otherParts = json.null, json.array({ })
+	if skill then
+		local effect = skill.activeEffect.grantedEffect
+		if effect.statSets and #effect.statSets > 1 then
+			local chosen = partIndex(skill.activeEffect.srcInstance, effect)
+			for index, set in ipairs(effect.statSets) do
+				if index == chosen then part = set.label else otherParts[#otherParts + 1] = set.label end
+			end
+		end
+	end
 	return {
 		level = build.characterLevel,
 		levelAuto = build.characterLevelAutoMode and true or false,
@@ -616,6 +644,8 @@ local function assumptions()
 		campaignStage = stage,
 		enemy = enemy,
 		mainSkill = skill and skill.activeEffect.grantedEffect.name or json.null,
+		mainSkillPart = part,
+		mainSkillOtherParts = otherParts,
 	}
 end
 
@@ -2174,7 +2204,10 @@ methods.get_skills = function()
 	for i, group in ipairs(build.skillsTab.socketGroupList) do
 		local gems = json.array({ })
 		for gi, gem in ipairs(group.gemList) do
+			local parts, part = partsOf(gem)
 			gems[#gems + 1] = {
+				parts = parts,
+				part = part,
 				index = gi,
 				nameSpec = gem.nameSpec or json.null,
 				gemId = gem.gemId or json.null,
@@ -2216,13 +2249,41 @@ methods.add_socket_group = function(params)
 	return { ok = true, groupIndex = #build.skillsTab.socketGroupList }
 end
 
+-- Selects the part (index or label) of the group's main skill.
+local function choosePart(group, wanted)
+	local skill = mainActiveSkill(group)
+	if not skill then error("this group has no active skill", 0) end
+	local effect = skill.activeEffect.grantedEffect
+	local sets = effect.statSets or { }
+	if #sets < 2 then error(effect.name .. " has only one part", 0) end
+	local labels = { }
+	for index, set in ipairs(sets) do
+		if index == tonumber(wanted) or set.label:lower() == tostring(wanted):lower() then
+			local gem = skill.activeEffect.srcInstance
+			gem.statSet = gem.statSet or { }
+			gem.statSet[effect.id] = index
+			return
+		end
+		labels[#labels + 1] = index .. " " .. set.label
+	end
+	error("unknown part " .. tostring(wanted) .. " of " .. effect.name .. "; parts: " .. table.concat(labels, ", "), 0)
+end
+
 methods.set_main_skill = function(params)
 	ensureBuildLoaded()
 	local index = tonumber(params and params.index)
 	if not index then error("params.index is required", 0) end
-	requireGroup(params.index)
+	local group = requireGroup(params.index)
+	local previous = build.mainSocketGroup
 	build.mainSocketGroup = index
 	refreshBuild()
+	local part = optional(params.part)
+	if part ~= nil then
+		local ok, err = pcall(choosePart, group, part)
+		if not ok then build.mainSocketGroup = previous end
+		refreshBuild()
+		if not ok then error(err, 0) end
+	end
 	return { ok = true }
 end
 

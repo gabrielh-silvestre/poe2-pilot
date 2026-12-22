@@ -6,6 +6,7 @@ from __future__ import annotations
 from mcp.server.mcpserver import Context, MCPServer
 
 from .app_context import get_manager
+from .bridge import BridgeProcess
 from .importers import load_build as _load_build_impl
 
 
@@ -22,11 +23,12 @@ def register(mcp: MCPServer) -> None:
         specific stat keys.
         """
         manager = get_manager(ctx)
-        bridge_a = await manager.spawn_scratch()
-        bridge_b = await manager.spawn_scratch()
+        bridges: list[BridgeProcess] = []
         try:
-            await _load_build_impl(bridge_a, source_a)
-            await _load_build_impl(bridge_b, source_b)
+            for source in (source_a, source_b):
+                bridges.append(await manager.spawn_scratch())
+                await _load_build_impl(bridges[-1], source)
+            bridge_a, bridge_b = bridges
             params = {"fields": fields} if fields else None
             stats_a = (await bridge_a.call("get_stats", params))["stats"]
             stats_b = (await bridge_b.call("get_stats", params))["stats"]
@@ -44,5 +46,5 @@ def register(mcp: MCPServer) -> None:
 
             return {"characterA": character_a, "characterB": character_b, "diff": diff}
         finally:
-            await manager.release_scratch(bridge_a)
-            await manager.release_scratch(bridge_b)
+            for bridge in bridges:
+                await manager.release_scratch(bridge)

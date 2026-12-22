@@ -2,16 +2,16 @@
 > [juddisjudd/pob-mcp](https://github.com/juddisjudd/pob-mcp) was archived on Dec 1, 2026.
 > Changes in this fork (package `pob2-mcp`):
 >
-> - works with Path of Building PoE2 **v0.25** (0.24+ host API definitions loaded,
+> - works with Path of Building PoE2 **v0.25** and **v0.27.0** (0.24+ host API definitions loaded,
 >   two-step object construction `new("Item"):Item(...)`, PoB's zlib share-code format,
 >   long pasted codes no longer mistaken for file paths, unparsable items explained);
 > - the Lua bridge ships **inside the package**, so it runs straight from
 >   `uvx --from git+https://github.com/D3v-R3d/poe2-mcp@<ref> pob2-mcp`;
 > - **Linux**: system zlib is found automatically (`libz.so.1`), no Windows DLL needed;
 > - **market prices** from poe.ninja's public PoE2 economy API: `price_check`, `list_leagues`;
-> - `export_build(to_file=…)` with a bare name saves into `POB_MCP_BUILDS_DIR` (created on
->   first use), so successive exports of a character can be compared;
-> - **build sheets**: each `load_build` also writes `POB_MCP_BUILDS_DIR/sheets/<time>-<name>.json`
+> - `export_build(to_file=…)` with a relative name saves into `POB_MCP_DATA_DIR`; an existing
+>   file is kept unless `overwrite=True`, and the PoB Builds folder is never written;
+> - **build sheets**: each `load_build` also writes `POB_MCP_DATA_DIR/sheets/<time>-<name>.json`
 >   (character, key stats, equipment with every mod, skill groups with their gems, quest
 >   rewards and whether the build counts them, allocated passives), so a
 >   host application can show a pobb.in-style build page without running PoB itself.
@@ -30,7 +30,10 @@
 >   supports would add, the quest rewards the build does not count, and each skill (DPS as the
 >   main skill, what the build loses without it); ranked, build restored;
 > - **`compare_skills`**: every usable active skill measured as the main skill (conditional ones
->   apart); **`try_changes`**: a list of ideas measured in one call, kept in `pistes/`;
+>   apart); **`try_changes`**: a list of ideas measured in one call, kept in `ideas/`;
+> - **`set_progress`**: act, level and boss, so stats use matching assumptions; tools that
+>   return stats also say which `assumptions` they rest on;
+> - `optimize_build` is a preview by default (`apply=False`);
 > - class portraits, the centre frame, group halos and ascendancy backgrounds (PoB sprite sheets) are copied beside the tree
 >   layout.
 >
@@ -40,7 +43,7 @@
 > `git clone https://github.com/LuaJIT/LuaJIT && cd LuaJIT && git checkout
 > 2460b3ff93a1c955de3d62cfc825de7d68dc272e && make && sudo make install`; then
 > `apt install luarocks && luarocks install luautf8`, and a PathOfBuilding-PoE2 checkout
-> (`git clone --depth 1 --branch v0.25.0 https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2`)
+> (`git clone --depth 1 --branch v0.27.0 https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2`)
 > passed as `POB_MCP_SOURCE_DIR`. Note: PoB2's own versions are `v0.x`; the `v2.x` tags
 > in that repository come from the PoE1 history.
 
@@ -244,7 +247,8 @@ needed:
 | `POB_MCP_INSTALL_DIR` | Path to the root folder of an installed release |
 | `POB_MCP_LUAJIT` | Path to a `luajit` executable, if it isn't on `PATH` |
 | `POB_MCP_ZLIB_PATH` | Path or name to load zlib from, if pob-mcp can't find it on its own |
-| `POB_MCP_BUILDS_DIR` | Path to your PoB Builds folder, for `list_local_builds` |
+| `POB_MCP_BUILDS_DIR` | Path to your PoB Builds folder, for `list_local_builds`. Read only: the server never creates it or writes in it |
+| `POB_MCP_DATA_DIR` | Folder for everything the server writes (sheets, trees, advice, ideas, relative exports). Unset: sheets and ideas are not saved and `save_advice` is refused |
 | `POB_MCP_LOG_LEVEL` | Log level for the Python side (default `INFO`); the bridge's own output is logged at `DEBUG` |
 
 ## What you can do with it
@@ -297,7 +301,7 @@ nothing.
 </details>
 
 <details>
-<summary><strong>Change a build</strong> (13 tools)</summary>
+<summary><strong>Change a build</strong> (14 tools)</summary>
 
 | Tool | What it does |
 |---|---|
@@ -310,6 +314,7 @@ nothing.
 | `add_gem` / `remove_gem` / `set_gem` | Add, remove, or edit a gem's level/quality/enabled state |
 | `list_valid_supports` | List support gems PoB considers valid for a skill |
 | `set_config` | Set a configuration option |
+| `set_progress` | Set act, character level and boss, the assumptions behind the stats |
 
 </details>
 
@@ -342,7 +347,7 @@ sets, and switch between them. Once you switch one, every other tool
 
 | Tool | What it does |
 |---|---|
-| `optimize_build` | Run a goal-directed (`damage`/`defence`/`balanced`) search over the passive tree, support gems, and local unique items, scoring every candidate change against PoB's real engine |
+| `optimize_build` | Run a goal-directed (`damage`/`defence`/`balanced`) search over the passive tree, support gems, and local unique items, scoring every candidate change against PoB's real engine. A preview unless `apply=True` |
 
 </details>
 

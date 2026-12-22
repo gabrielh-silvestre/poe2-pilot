@@ -2,8 +2,8 @@
 skills with gems) written next to the exports each time a build is loaded or exported.
 
 A host application can show them as a build page (a pobb.in/Maxroll-style view) without
-talking to PoB itself: it only reads `<POB_MCP_BUILDS_DIR>/sheets/*.json`. Nothing is written
-when POB_MCP_BUILDS_DIR is not set.
+talking to PoB itself: it only reads `<POB_MCP_DATA_DIR>/sheets/*.json`. Nothing is written
+when POB_MCP_DATA_DIR is not set.
 """
 
 from __future__ import annotations
@@ -11,14 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .art import gem_picture, item_picture, picture
-from .bridge import BridgeProcess
+from .bridge import BridgeError, BridgeProcess
+from .locate import data_dir
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +30,8 @@ SHEET_VERSION = 1
 
 
 def sheets_dir() -> Path | None:
-    builds = os.environ.get("POB_MCP_BUILDS_DIR")
-    return Path(builds).expanduser() / SHEETS_FOLDER if builds else None
+    data = data_dir()
+    return data / SHEETS_FOLDER if data else None
 
 
 def _slug(text: str) -> str:
@@ -147,6 +147,8 @@ async def save_sheet(bridge: BridgeProcess, stats: dict, origin: str, name: str 
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
         return str(path)
     except Exception as exc:  # noqa: BLE001 - never fail the tool for a sheet
+        if isinstance(exc, BridgeError) and not bridge.running:
+            raise  # the build itself is gone: that is the error to report
         logger.warning("build sheet not saved: %s", exc)
         return None
 
@@ -161,4 +163,6 @@ async def refresh_tree_layout(bridge: BridgeProcess) -> None:
         version = ((await bridge.call("build_sheet")).get("tree") or {}).get("version")
         await _save_tree_layout(bridge, folder.parent / TREES_FOLDER, version)
     except Exception as exc:  # noqa: BLE001 - a layout must never break loading a build
+        if isinstance(exc, BridgeError) and not bridge.running:
+            raise
         logger.warning("tree layout not refreshed: %s", exc)

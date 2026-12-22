@@ -9,8 +9,9 @@
 >   `uvx --from git+https://github.com/D3v-R3d/poe2-mcp@<ref> pob2-mcp`;
 > - **Linux**: system zlib is found automatically (`libz.so.1`), no Windows DLL needed;
 > - **market prices** from poe.ninja's public PoE2 economy API: `price_check`, `list_leagues`;
-> - `export_build(to_file=…)` with a relative name saves into `POB_MCP_DATA_DIR`; an existing
->   file is kept unless `overwrite=True`, and the PoB Builds folder is never written;
+> - `export_build(to_file=…)` writes `.xml` or `.txt` files only; a relative name saves into
+>   `POB_MCP_DATA_DIR`, an existing file is kept unless `overwrite=True`, and the PoB Builds folder
+>   is never written (except a `POB_MCP_DATA_DIR` that is a subfolder of it);
 > - **build sheets**: each `load_build` also writes `POB_MCP_DATA_DIR/sheets/<time>-<name>.json`
 >   (character, key stats, equipment with every mod, skill groups with their gems, quest
 >   rewards and whether the build counts them, allocated passives), so a

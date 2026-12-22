@@ -51,7 +51,7 @@ for line in sys.stdin:
     change = params.get("change") or {}
     if method in ("crash", os.environ.get("FAKE_ENGINE_CRASH_ON")) or change.get("var") == "crash":
         sys.exit(1)
-    if method == "hang":
+    if method in ("hang", os.environ.get("FAKE_ENGINE_HANG_ON")):
         time.sleep(30)
     if method == "load_build_xml" and params["xml"] == os.environ.get("FAKE_ENGINE_REFUSE_XML"):
         send({"id": request["id"], "error": {"message": "checkpoint refused"}})
@@ -86,6 +86,8 @@ for line in sys.stdin:
     elif method == "search_tree":
         result = {"nodes": [], "total": 0}
     send({"id": request["id"], "result": result})
+if os.environ.get("FAKE_ENGINE_HANG_ON"):
+    time.sleep(30)  # a busy engine does not leave just because its input closed
 """
 
 

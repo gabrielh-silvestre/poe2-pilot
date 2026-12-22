@@ -7,8 +7,12 @@ import os
 from contextlib import asynccontextmanager
 
 import pytest
+from mcp import Client
+from mcp.server.mcpserver import MCPServer
 from support import server_env, serve, write_fake_engine
 
+from pob_mcp import tools_compare
+from pob_mcp.app_context import AppContext
 from pob_mcp.bridge import BridgeError, BridgeManager, BridgeProcess
 from pob_mcp.locate import locate_pob
 
@@ -386,12 +390,6 @@ async def test_it_should_check_the_export_path_before_exporting_the_build(tmp_pa
 
 
 async def test_it_should_leave_no_engine_running_when_the_second_compared_build_fails(fake, monkeypatch):
-    from mcp import Client
-    from mcp.server.mcpserver import MCPServer
-
-    from pob_mcp import tools_compare
-    from pob_mcp.app_context import AppContext
-
     started = []
     real_start = BridgeProcess.start
 
@@ -413,3 +411,40 @@ async def test_it_should_leave_no_engine_running_when_the_second_compared_build_
 
         assert result.is_error
         assert not started[0].running
+
+
+@pytest.mark.parametrize(
+    "hang_on, moment, calls",
+    [("get_stats", "get_stats", 1), ("nothing", "get_character", 2)],
+    ids=["while-measuring", "while-releasing"],
+)
+async def test_it_should_leave_no_engine_running_when_a_comparison_is_cancelled(
+    fake, tmp_path, monkeypatch, hang_on, moment, calls
+):
+    log = tmp_path / "engine.log"
+    monkeypatch.setenv("FAKE_ENGINE_LOG", str(log))
+    monkeypatch.setenv("FAKE_ENGINE_HANG_ON", hang_on)
+    started = []
+    real_start = BridgeProcess.start
+
+    async def start(self):
+        await real_start(self)
+        started.append(self)
+
+    @asynccontextmanager
+    async def lifespan(_):
+        yield AppContext(manager=BridgeManager(*fake))
+
+    monkeypatch.setattr(BridgeProcess, "start", start)
+    server = MCPServer("test", lifespan=lifespan)
+    tools_compare.register(server)
+    async with Client(server) as client:
+        call = asyncio.create_task(client.call_tool("compare_builds", {"source_a": "<a/>", "source_b": "<b/>"}))
+        while not (log.exists() and log.read_text().split().count(moment) >= calls):
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+
+        call.cancel()
+        await asyncio.sleep(1)
+
+        assert [proc.running for proc in started] == [False, False]

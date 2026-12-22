@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import signal
@@ -190,6 +191,14 @@ async def test_it_should_save_nothing_without_a_data_folder(tmp_path):
     assert list((tmp_path / "builds").iterdir()) == []
 
 
+@pytest_asyncio.fixture(loop_scope="module")
+async def own_server(tmp_path):
+    """A server of its own: a poisoned engine must not spoil the shared one."""
+    async with serve_in_task(server_env(tmp_path)) as server:
+        await server.call("new_build")
+        yield server
+
+
 POE1_BUILD = (
     '<PathOfBuilding><Build level="90" className="Witch" targetVersion="3_0" mainSocketGroup="1"/>'
     '<Tree activeSpec="1"><Spec treeVersion="3_25" classId="3" ascendClassId="1" nodes="100,200"/></Tree>'
@@ -204,7 +213,8 @@ async def _numbers(server) -> tuple:
 
 
 @pytest.mark.parametrize("position", ["load_build", "source_a", "source_b"])
-async def test_it_should_refuse_a_build_pob_cannot_open_and_keep_the_current_one(server, folders, position):
+async def test_it_should_refuse_a_build_pob_cannot_open_and_keep_the_current_one(own_server, folders, position):
+    server = own_server
     await server.call("equip_item_raw", item_text=RING)
     good = folders / "good.xml"
     good.write_text((await server.call("export_build"))["content"])
@@ -222,7 +232,8 @@ async def test_it_should_refuse_a_build_pob_cannot_open_and_keep_the_current_one
     assert await _numbers(server) == before
 
 
-async def test_it_should_check_an_idea_s_slot_like_the_setter_does(server):
+async def test_it_should_check_an_idea_s_slot_like_the_setter_does(own_server):
+    server = own_server
     await server.call("try_changes", changes=[])  # the reload a trial ends with rewrites the XML once
     before = (await server.call("export_build"))["content"]
 
@@ -234,15 +245,75 @@ async def test_it_should_check_an_idea_s_slot_like_the_setter_does(server):
     assert (await server.call("export_build"))["content"] == before
 
 
-async def test_it_should_keep_the_engine_healthy_after_a_refused_load(server, folders):
-    good = folders / "healthy.xml"
-    good.write_text((await server.call("export_build"))["content"])
-    poe1 = folders / "poe1.xml"
+async def _witch(server, level: int) -> None:
+    classes = (await server.session.call_tool("list_classes", {})).structured_content["result"]
+    await server.call("select_class", class_id=next(c["id"] for c in classes if c["name"] == "Witch"))
+    await server.call("set_progress", act=2, level=level)
+
+
+async def _build_rich_character(server) -> None:
+    """A level 22 Witch with three skill groups, items and passives, all invented."""
+    await _witch(server, level=22)
+    for index, name in enumerate(("Essence Drain", "Contagion", "Fireball"), start=1):
+        gems = (await server.call("list_gems", query=name))["gems"]
+        await server.call("add_socket_group")
+        await server.call("add_gem", group_index=index, gem_id=next(g["gemId"] for g in gems if g["name"] == name))
+        for support in (await server.call("list_valid_supports", group_index=index))["supports"][:2]:
+            await server.call("add_gem", group_index=index, gem_id=support["gemId"])
+    for base in ("Iron Ring", "Crimson Amulet", "Rawhide Belt"):
+        await server.call("equip_item_raw", item_text=f"Rarity: RARE\nMade Up\n{base}\n--------\n+20 to maximum Life\n")
+    for _ in range(3):
+        nodes = (await server.call("search_tree", node_type="Notable", limit=50))["nodes"]
+        await server.call("alloc_node", node_id=next(n["id"] for n in nodes if not n["allocated"] and n["pathCost"]))
+
+
+async def test_it_should_keep_the_engine_healthy_after_a_refused_load(own_server, tmp_path):
+    good, poe1 = tmp_path / "healthy.xml", tmp_path / "poe1.xml"
     poe1.write_text(POE1_BUILD)
+    await _build_rich_character(own_server)
+    good.write_text((await own_server.call("export_build"))["content"])
+    await own_server.call("load_build", source=str(good))
 
-    await server.error("load_build", source=str(poe1))
+    await own_server.error("load_build", source=str(poe1))
 
-    await server.call("export_build")
-    await server.call("set_progress", act=2)
-    await server.call("load_build", source=str(good))
-    await server.call("export_build")
+    await own_server.call("export_build")
+    await own_server.call("set_progress", act=2)
+    await own_server.call("load_build", source=str(good))
+    await own_server.call("export_build")
+
+
+async def test_it_should_measure_essence_drain_as_a_working_skill_in_try_changes(server):
+    await _witch(server, level=40)
+
+    [result] = (await server.call("try_changes", changes=[{"type": "skill", "gem": "Essence Drain"}]))["results"]
+
+    assert {"TotalDPS", "CombinedDPS"} & set(result["gains"]), result
+
+
+@pytest.mark.parametrize(
+    "change, differ",
+    [({"act": 2, "level": 60}, False), ({"act": 3}, True), ({"act": 2, "boss": True}, True)],
+    ids=["level-only", "campaign-stage", "enemy"],
+)
+async def test_it_should_say_whether_compared_builds_assume_the_same_things(server, folders, change, differ):
+    await server.call("set_progress", act=2, level=20)
+    first = (await server.call("export_build"))["content"]
+    await server.call("set_progress", **change)
+    second = (await server.call("export_build"))["content"]
+
+    result = await server.call("compare_builds", source_a=first, source_b=second)
+
+    assert result["assumptionsA"]["campaignStage"] == "Act 2 (-10%)"
+    assert result["assumptionsB"]["campaignStage"] and result["assumptionsDiffer"] is differ
+
+
+async def test_it_should_choose_the_skill_part_through_the_tool(server):
+    await _witch(server, level=40)
+    gems = (await server.call("list_gems", query="Essence Drain"))["gems"]
+    await server.call("add_socket_group")
+    await server.call("add_gem", group_index=1, gem_id=next(g["gemId"] for g in gems if g["name"] == "Essence Drain"))
+
+    result = await server.call("set_main_skill", group_index=1, part="Damage over Time")
+
+    assert result["assumptions"]["mainSkillPart"] == "Damage over Time"
+    assert "part" in server.instructions.lower()

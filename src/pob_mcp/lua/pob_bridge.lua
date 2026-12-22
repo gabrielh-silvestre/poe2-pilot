@@ -533,10 +533,17 @@ local function partsOf(gem)
 	end
 end
 
--- PoB hides the slots the build does not have (Ring 3, charm slots above the belt's limit). It
+local function charmLimit()
+	return build.calcsTab.mainOutput.CharmLimit or 0
+end
+
+-- A slot the build does not have: one PoB hides (Ring 3), or a charm slot above the calculated
+-- limit (PoB still shows the first three, but a charm there adds nothing). PoB
 -- also hides the weapon swap, which does exist; tree jewel sockets go by their allocation.
 local function hiddenSlot(slot)
 	if slot.weaponSet or slot.nodeId then return false end
+	local charm = tonumber(slot.slotName:match("^Charm (%d+)$"))
+	if charm and charm > charmLimit() then return true end
 	local shown = slot.shown
 	if type(shown) == "function" then shown = shown(slot) end
 	return not shown
@@ -2198,6 +2205,9 @@ methods.equip_item_raw = function(params)
 	end
 	if slotName and closedSocket(itemsTab.slots[slotName]) then
 		error(slotName .. " is an unallocated jewel socket; allocate its node first", 0)
+	end
+	if item.type == "Charm" and charmLimit() == 0 then
+		error("the belt gives no charm slot", 0)
 	end
 	if slotName and not usable(itemsTab.slots[slotName]) then
 		error(item.name .. " cannot go in " .. slotName .. "; valid slots: " .. table.concat(validSlots, ", "), 0)

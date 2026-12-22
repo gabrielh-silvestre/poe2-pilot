@@ -72,11 +72,11 @@ def test_missing_install_raises_clear_error(tmp_path: Path) -> None:
         assert "not-a-pob-install" in str(exc)
 
 
-def test_the_configured_builds_folder_is_created(tmp_path: Path, monkeypatch) -> None:
+def test_a_missing_configured_builds_folder_is_not_created(tmp_path: Path, monkeypatch) -> None:
     from pob_mcp.locate import locate_builds_dir
 
     _make_checkout_layout(tmp_path)
     pob = locate_pob(source_dir=str(tmp_path))
     wanted = tmp_path / "mes builds" / "poe2"
     monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(wanted))
-    assert locate_builds_dir(pob) == wanted.resolve() and wanted.is_dir()
+    assert locate_builds_dir(pob) is None and not wanted.exists()

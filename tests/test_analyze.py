@@ -1,5 +1,7 @@
 """analyze_build: ranking of what PoB measured (the measuring itself runs in the bridge)."""
 
+import pytest
+
 from pob_mcp.tools_analyze import summarise
 
 RAW = {
@@ -32,26 +34,36 @@ def test_passives_are_ranked_per_point_and_useless_ones_dropped():
     assert [p["name"] for p in result["passives_for_defence"]] == ["Life"]
 
 
-def test_supports_and_quests_keep_only_real_gains():
+def test_supports_keep_only_real_gains():
     result = summarise(RAW)
     assert [s["name"] for s in result["main_skill_supports_to_add"]] == ["Controlled Destruction", "Chain I"]
     assert result["main_skill_supports_now"][0]["name"] == "Rapid Casting I"
-    assert [q["quest"] for q in result["quest_rewards_not_counted"]] == ["Candlemass"]
     assert result["dps_key"] == "TotalDPS"
     assert [s["name"] for s in result["lineage_supports_to_add"]] == ["Rakiata's Flow"]
-
-
-def test_a_file_from_the_builds_folder_is_not_a_new_build(tmp_path, monkeypatch):
-    from pob_mcp.tools_inspect import _in_builds_folder
-
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
-    assert _in_builds_folder(str(tmp_path / "sheets" / "20261214-153111-witch-20.xml"))
-    assert _in_builds_folder(str(tmp_path / "2026-12-14-Redwan-Witch-BloodMage.xml"))
-    assert not _in_builds_folder("/home/someone/pob-code.txt")
-    assert not _in_builds_folder("eNrtXW1z2zYS")
 
 
 def test_deltas_keep_only_real_changes():
     from pob_mcp.tools_analyze import _delta
 
     assert _delta({"Life": 300, "TotalDPS": 80.0}, {"Life": 300, "TotalDPS": 92.4}) == {"TotalDPS": 12.4}
+
+
+def test_it_should_keep_quest_rewards_that_measured_no_gain():
+    result = summarise(RAW)
+
+    assert [q["quest"] for q in result["quest_rewards_not_counted"]] == ["Beira", "Candlemass"]
+
+
+@pytest.mark.parametrize("error", [None, "no quest reward data in this PoB"])
+def test_it_should_carry_why_quest_rewards_are_missing(error):
+    raw = RAW if error is None else RAW | {"quests": None, "questsError": error}
+
+    result = summarise(raw)
+
+    assert result["quest_rewards_error"] == error
+
+
+def test_it_should_explain_both_ways_to_count_a_quest_reward():
+    notes = summarise(RAW)["notes"]
+
+    assert all(word in notes for word in ("set_config", "alloc_node", "nodeId", "option"))

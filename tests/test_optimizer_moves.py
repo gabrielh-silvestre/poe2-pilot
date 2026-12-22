@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 import pytest
 
+from pob_mcp.optimizer.engine import optimize
 from pob_mcp.optimizer.moves import generate_gem_moves, generate_item_moves, generate_tree_moves
 
 
@@ -112,3 +113,113 @@ async def test_generate_item_moves_skips_currently_equipped() -> None:
     await moves[0].apply(bridge)
     assert bridge.calls[-1][0] == "equip_item_raw"
     assert bridge.calls[-1][1] == {"text": "raw-other", "slot": "Amulet"}
+
+
+def _node(node_id: int, name: str, cost: int) -> dict:
+    return {"id": node_id, "name": name, "allocated": False, "pathCost": cost}
+
+
+def _tree_search(nodes: list[dict]):
+    return lambda params: {"nodes": nodes if params.get("type") == "Notable" else []}
+
+
+async def test_it_should_order_tree_moves_by_cost_before_applying_the_limit():
+    nodes = [_node(1, "Alpha", 5), _node(2, "Zulu", 1), _node(3, "Mike", 2)]
+    bridge = ScriptedBridge({"search_tree": _tree_search(nodes)})
+
+    moves = await generate_tree_moves(bridge, search_radius=8, limit=2)
+
+    assert [m.cost for m in moves] == [1, 2]
+    assert "Zulu" in moves[0].label
+
+
+async def test_it_should_search_only_the_main_tree():
+    bridge = ScriptedBridge({"search_tree": _tree_search([])})
+
+    await generate_tree_moves(bridge, search_radius=8)
+
+    assert all(params["ascendancyName"] is False for _, params in bridge.calls)
+
+
+async def test_it_should_order_item_moves_by_label():
+    bridge = ScriptedBridge(
+        {
+            "list_slots": {"slots": [{"slot": "Ring 1"}, {"slot": "Amulet"}]},
+            "list_uniques_for_slot": {"items": [{"name": "B", "raw": "b"}, {"name": "A", "raw": "a"}]},
+        }
+    )
+
+    labels = [m.label for m in await generate_item_moves(bridge)]
+
+    assert labels == sorted(labels)
+
+
+class SearchBridge:
+    """Offers tree, gem and item moves; no move ever changes the stats."""
+
+    running = True
+
+    def __init__(self, tree_nodes: list[dict], available: int | None = None):
+        self.available = available
+        self.applied: list[tuple[str, dict]] = []
+        gems = [{"index": i, "gemId": f"gem{i}", "level": 1, "quality": 0} for i in (1, 2)]
+        self.replies = {
+            "search_tree": _tree_search(tree_nodes),
+            "get_skills": {"socketGroups": [{"index": 1, "enabled": True, "gems": gems}]},
+            "list_valid_supports": {"supports": [{"gemId": f"s{i}", "name": f"S{i}"} for i in range(8)]},
+            "list_slots": {"slots": [{"slot": "Amulet", "itemName": None}]},
+            "list_uniques_for_slot": {"items": [{"name": f"U{i}", "raw": f"u{i}"} for i in range(12)]},
+        }
+
+    async def call(self, method: str, params: dict | None = None, timeout: float = 30.0):
+        if method == "get_stats":
+            return {"stats": {"Life": 100, "TotalDPS": 100, "TotalEHP": 100}}
+        if method == "get_tree_state":
+            return {"points": {"used": 10, "available": self.available}}
+        if method in ("alloc_node", "add_gem", "equip_item_raw"):
+            self.applied.append((method, params or {}))
+        if method not in self.replies:
+            return {"ok": True}
+        reply = self.replies[method]
+        return reply(params or {}) if callable(reply) else reply
+
+    async def snapshot(self):
+        return {"xml": "<x/>", "name": "x"}
+
+    async def restore(self, snapshot) -> None:
+        pass
+
+
+async def _tried(bridge: SearchBridge, scope: list[str]) -> list[tuple[str, dict]]:
+    await optimize(bridge, "damage", scope, max_iterations=1)
+    return bridge.applied
+
+
+MANY_NODES = [_node(i, f"N{i:03}", 1) for i in range(200)]
+
+
+async def test_it_should_give_every_scope_its_turn_when_candidates_exceed_the_cap():
+    bridge = SearchBridge(MANY_NODES)
+
+    tried = await _tried(bridge, ["tree", "gems", "items"])
+
+    methods = [m for m, _ in tried]
+    assert len(methods) == 80
+    assert (methods.count("add_gem"), methods.count("equip_item_raw")) == (8, 12)
+
+
+async def test_it_should_try_the_same_candidates_every_time():
+    first = await _tried(SearchBridge(MANY_NODES), ["tree", "gems", "items"])
+
+    second = await _tried(SearchBridge(MANY_NODES), ["tree", "gems", "items"])
+
+    assert first == second
+
+
+@pytest.mark.parametrize("available, tried_ids", [(12, [1, 2]), (None, [1, 2, 3])])
+async def test_it_should_drop_tree_moves_the_free_points_cannot_pay(available, tried_ids):
+    nodes = [_node(1, "A", 1), _node(2, "B", 2), _node(3, "C", 3)]
+
+    tried = await _tried(SearchBridge(nodes, available), ["tree"])
+
+    assert [params["id"] for _, params in tried] == tried_ids

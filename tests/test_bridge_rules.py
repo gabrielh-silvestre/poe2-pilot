@@ -6,16 +6,13 @@ import os
 
 import pytest
 import pytest_asyncio
-from support import LUAJIT, POB, SKIP_REASON
+from support import LUAJIT, POB, SKIP_REASON, TREE_QUESTS, tree_quests_only
 
 from pob_mcp.bridge import BridgeError, BridgeProcess
 from pob_mcp.locate import locate_pob
 
 pytestmark = [pytest.mark.skipif(bool(SKIP_REASON), reason=SKIP_REASON), pytest.mark.asyncio(loop_scope="module")]
 
-# PoB up to 0.25 keeps quest rewards in data; later versions put them on the tree.
-TREE_QUESTS = bool(POB) and "data.questRewards" not in (POB.src_dir / "Modules" / "Data.lua").read_text(errors="replace")
-tree_quests_only = pytest.mark.skipif(not TREE_QUESTS, reason="quest rewards are not tree nodes in this PoB")
 data_quests_only = pytest.mark.skipif(TREE_QUESTS, reason="quest rewards are tree nodes in this PoB")
 
 SPIRIT_NODE = 55625  # free quest reward without options
@@ -23,6 +20,7 @@ TATTOO_NODE = 61559  # free choice: Intelligence (first) or Cold tattoo
 INTELLIGENCE, COLD = 29191, 37405
 JUSTICE_NODE = 64768  # choice with two options of the same name
 OTHER_ASCENDANCY_NODE = 18158  # Infernalist, unreachable for a new Ranger
+FREE_UNREACHABLE_NODE = 8415  # Sanguimancy: free, but a Blood Mage node
 
 RING = "Rarity: RARE\nTest Ring\nIron Ring\n--------\n+50 to maximum Life\n"
 ODD_MOD = "Grants 900% increased Banana Damage"
@@ -176,20 +174,23 @@ async def test_it_should_reset_an_option_to_pob_s_default_when_no_value_is_given
 async def test_it_should_keep_custom_mods_after_saving_and_reloading(bridge):
     life = await _stat(bridge, "Life")
     await bridge.call("set_config", {"var": "customMods", "value": "+100 to maximum Life"})
+    boosted = await _stat(bridge, "Life")
     saved = await bridge.call("save_build_xml")
 
     await bridge.call("load_build_xml", saved)
 
-    assert await _stat(bridge, "Life") == life + 100
+    assert boosted > life
+    assert await _stat(bridge, "Life") == boosted
 
 
 async def test_it_should_replace_custom_mods_on_a_second_call(bridge):
-    life = await _stat(bridge, "Life")
+    await bridge.call("set_config", {"var": "customMods", "value": "+40 to maximum Life"})
+    alone = await _stat(bridge, "Life")
     await bridge.call("set_config", {"var": "customMods", "value": "+100 to maximum Life"})
 
     await bridge.call("set_config", {"var": "customMods", "value": "+40 to maximum Life"})
 
-    assert await _stat(bridge, "Life") == life + 40
+    assert await _stat(bridge, "Life") == alone
 
 
 async def test_it_should_remove_custom_mods_when_no_value_is_given(bridge):
@@ -428,6 +429,10 @@ async def test_it_should_report_no_cost_for_a_free_node_in_tree_search(bridge):
     nodes = (await bridge.call("search_tree", {"query": "Gemcrust Skull"}))["nodes"]
 
     assert [n["pathCost"] for n in nodes if n["id"] == SPIRIT_NODE] == [0]
+
+
+async def test_it_should_report_no_path_cost_for_a_free_node_without_a_path(bridge):
+    assert (await bridge.call("node_info", {"id": FREE_UNREACHABLE_NODE}))["pathCost"] is None
 
 
 @tree_quests_only

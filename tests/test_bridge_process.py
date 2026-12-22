@@ -220,6 +220,15 @@ async def test_it_should_pass_unknown_mods_points_and_warning_through_try_change
     assert result.items() >= {"unrecognisedMods": ["odd mod"], "points": {"used": 9}, "warning": "over budget"}.items()
 
 
+async def test_it_should_report_assumptions_with_a_skill_comparison(tmp_path):
+    async with _fake_server(tmp_path) as server:
+        await server.call("new_build")
+
+        result = await server.call("compare_skills", limit=1)
+
+    assert result["assumptions"] == {"level": 1}
+
+
 async def test_it_should_not_apply_an_optimization_unless_asked(tmp_path):
     async with _fake_server(tmp_path) as server:
         await server.call("new_build")

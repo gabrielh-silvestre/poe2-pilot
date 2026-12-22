@@ -9,6 +9,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -18,6 +19,10 @@ try:
     POB, LUAJIT, SKIP_REASON = locate_pob(), locate_luajit(), ""
 except (PobNotFoundError, LuaJitNotFoundError) as exc:
     POB, LUAJIT, SKIP_REASON = None, None, str(exc)
+
+# PoB up to 0.25 keeps quest rewards in data; later versions put them on the tree.
+TREE_QUESTS = bool(POB) and "data.questRewards" not in (POB.src_dir / "Modules" / "Data.lua").read_text(errors="replace")
+tree_quests_only = pytest.mark.skipif(not TREE_QUESTS, reason="quest rewards are not tree nodes in this PoB")
 
 # Speaks the bridge's line protocol; every start and method goes to FAKE_ENGINE_LOG.
 FAKE_ENGINE = r"""

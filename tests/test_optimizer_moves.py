@@ -162,7 +162,7 @@ class SearchBridge:
     def __init__(self, tree_nodes: list[dict], available: int | None = None):
         self.available = available
         self.applied: list[tuple[str, dict]] = []
-        gems = [{"index": i, "gemId": f"gem{i}", "level": 1, "quality": 0} for i in (1, 2)]
+        gems = [{"index": i, "gemId": f"gem{i}", "level": 1, "quality": 0} for i in range(1, 7)]
         self.replies = {
             "search_tree": _tree_search(tree_nodes),
             "get_skills": {"socketGroups": [{"index": 1, "enabled": True, "gems": gems}]},
@@ -205,7 +205,8 @@ async def test_it_should_give_every_scope_its_turn_when_candidates_exceed_the_ca
 
     methods = [m for m, _ in tried]
     assert len(methods) == 80
-    assert (methods.count("add_gem"), methods.count("equip_item_raw")) == (8, 12)
+    # 40 tree + 40 gem + 12 item moves offered: the items run out, the other two share the rest
+    assert [methods.count(m) for m in ("alloc_node", "add_gem", "equip_item_raw")] == [34, 34, 12]
 
 
 async def test_it_should_try_the_same_candidates_every_time():

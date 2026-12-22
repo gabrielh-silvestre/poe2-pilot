@@ -1903,13 +1903,16 @@ end
 -- Every active skill gem the character can use, alone in a new group made the main skill:
 -- its DPS, beside the current main skill's DPS without its supports (a fair comparison).
 methods.compare_skills = function(params)
+	-- os.time is wall clock (whole seconds), unlike os.clock.
+	local started = os.time()
 	ensureBuildLoaded()
+	local maxSeconds = tonumber(params and params.maxSeconds) or 240
 	local limit = tonumber(params and params.limit) or 15
 	local key = dpsKey()
 	local list = build.skillsTab.socketGroupList
 	local main = build.mainSocketGroup
 	local mainGroup = list[main]
-	local present, currentName, bare = { }, json.null, json.null
+	local present, currentName, bare, mainTags = { }, json.null, json.null, { }
 	for _, group in ipairs(list) do
 		for _, gem in ipairs(group.gemList or { }) do
 			if gem.gemData then present[gem.gemData.name] = true end
@@ -1918,6 +1921,7 @@ methods.compare_skills = function(params)
 	if mainGroup then
 		local active = activeGemOf(mainGroup)
 		currentName = active and active.gemData.name or json.null
+		mainTags = active and active.gemData.tags or { }
 		local disabled = { }
 		for _, gem in ipairs(mainGroup.gemList) do
 			local effect = gem.gemData and gem.gemData.grantedEffect
@@ -1931,36 +1935,59 @@ methods.compare_skills = function(params)
 		for _, gem in ipairs(disabled) do gem.enabled = true end
 		build.skillsTab:ProcessSocketGroup(mainGroup)
 	end
-	local results = { }
+	-- Skills closest to the main one come first, so a partial run has measured those.
+	local candidates = { }
 	for gemId, gemData in pairs(build.data.gems) do
 		local effect = gemData.grantedEffect
 		local level = effect and not effect.support and not present[gemData.name] and gemLevelFor(gemData)
 		if level then
-			local group = { label = "", enabled = true, gemList = { newGem(gemId, level) } }
-			table.insert(list, group)
-			build.mainSocketGroup = #list
-			local ok = pcall(function()
-				build.skillsTab:ProcessSocketGroup(group)
-				refreshBuild()
-			end)
-			local dps = ok and build.calcsTab.mainOutput[key] or 0
-			table.remove(list)
-			build.mainSocketGroup = main
-			if type(dps) == "number" and dps > 0 then
-				-- Skills whose damage rests on something PoB assumes (corpses to detonate, a
-				-- curse to pay off, a trigger, minions...) are told apart from direct ones.
-				local tags = gemData.tags or { }
-				results[#results + 1] = {
-					gemId = gemId, name = gemData.name, level = level, tags = gemData.tagString or json.null,
-					dps = math.floor(dps * 10 + 0.5) / 10,
-					conditional = (tags.detonator or tags.payoff or tags.trigger or tags.conditional
-						or tags.meta or tags.minion) and true or false,
-				}
+			local shared = 0
+			for tag in pairs(gemData.tags or { }) do
+				if mainTags[tag] then shared = shared + 1 end
 			end
+			candidates[#candidates + 1] = { gemId = gemId, gemData = gemData, name = gemData.name, level = level, shared = shared }
+		end
+	end
+	table.sort(candidates, function(a, b)
+		if a.shared ~= b.shared then return a.shared > b.shared end
+		return byName(a, b)
+	end)
+	local results, measured = { }, 0
+	for _, candidate in ipairs(candidates) do
+		if os.difftime(os.time(), started) >= maxSeconds then break end
+		local gemId, gemData, level = candidate.gemId, candidate.gemData, candidate.level
+		local group = { label = "", enabled = true, gemList = { newGem(gemId, level) } }
+		table.insert(list, group)
+		build.mainSocketGroup = #list
+		local ok = pcall(function()
+			build.skillsTab:ProcessSocketGroup(group)
+			refreshBuild()
+		end)
+		local dps = ok and build.calcsTab.mainOutput[key] or 0
+		-- By identity: the frame may append granted groups after ours, and removing the last
+		-- one would leave ours in the build, making every later frame slower.
+		for i = #list, 1, -1 do
+			if list[i] == group then table.remove(list, i) end
+		end
+		build.mainSocketGroup = main
+		measured = measured + 1
+		if type(dps) == "number" and dps > 0 then
+			-- Skills whose damage rests on something PoB assumes (corpses to detonate, a
+			-- curse to pay off, a trigger, minions...) are told apart from direct ones.
+			local tags = gemData.tags or { }
+			results[#results + 1] = {
+				gemId = gemId, name = gemData.name, level = level, tags = gemData.tagString or json.null,
+				dps = math.floor(dps * 10 + 0.5) / 10,
+				conditional = (tags.detonator or tags.payoff or tags.trigger or tags.conditional
+					or tags.meta or tags.minion) and true or false,
+			}
 		end
 	end
 	refreshBuild()
-	table.sort(results, function(a, b) return a.dps > b.dps end)
+	table.sort(results, function(a, b)
+		if a.dps ~= b.dps then return a.dps > b.dps end
+		return byName(a, b)
+	end)
 	local direct, conditional, seen = json.array({ }), json.array({ }), { }
 	for _, result in ipairs(results) do
 		if not seen[result.name] then
@@ -1969,13 +1996,18 @@ methods.compare_skills = function(params)
 			if #into < (result.conditional and 5 or limit) then into[#into + 1] = result end
 		end
 	end
+	local note = "Each skill alone, without supports, at the highest level the character allows. "
+		.. "conditionalCandidates rest on conditions PoB assumes met (corpses, curses, triggers, minions): "
+		.. "check them before advising."
+	if measured < #candidates then
+		note = note .. (" PARTIAL: the time limit of %d seconds was reached and %d of %d skills were left out.")
+			:format(maxSeconds, #candidates - measured, #candidates)
+	end
 	return {
 		dpsKey = key, currentMain = currentName,
 		currentMainWithoutSupports = type(bare) == "number" and math.floor(bare * 10 + 0.5) / 10 or bare,
-		candidates = direct, conditionalCandidates = conditional, measured = #results,
-		note = "Each skill alone, without supports, at the highest level the character allows. "
-			.. "conditionalCandidates rest on conditions PoB assumes met (corpses, curses, triggers, minions): "
-			.. "check them before advising.",
+		candidates = direct, conditionalCandidates = conditional,
+		measured = measured, total = #candidates, complete = measured == #candidates, note = note,
 	}
 end
 

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import os
 from contextlib import asynccontextmanager
+from functools import partial
+from types import SimpleNamespace
 
+import anyio
 import pytest
 from mcp import Client
 from mcp.server.mcpserver import MCPServer
@@ -413,38 +416,48 @@ async def test_it_should_leave_no_engine_running_when_the_second_compared_build_
         assert not started[0].running
 
 
+def _compare_builds_tool(manager: BridgeManager):
+    """The compare_builds tool as a plain coroutine, so that the test owns its cancel scope."""
+    tools = {}
+    tools_compare.register(SimpleNamespace(tool=lambda: lambda fn: tools.setdefault(fn.__name__, fn)))
+    lifespan = SimpleNamespace(lifespan_context=AppContext(manager=manager))
+    return partial(tools["compare_builds"], SimpleNamespace(request_context=lifespan))
+
+
 @pytest.mark.parametrize(
     "hang_on, moment, calls",
     [("get_stats", "get_stats", 1), ("nothing", "get_character", 2)],
     ids=["while-measuring", "while-releasing"],
 )
 async def test_it_should_leave_no_engine_running_when_a_comparison_is_cancelled(
-    fake, tmp_path, monkeypatch, hang_on, moment, calls
+    manager, tmp_path, monkeypatch, hang_on, moment, calls
 ):
     log = tmp_path / "engine.log"
     monkeypatch.setenv("FAKE_ENGINE_LOG", str(log))
     monkeypatch.setenv("FAKE_ENGINE_HANG_ON", hang_on)
-    started = []
+    engines = []
     real_start = BridgeProcess.start
 
     async def start(self):
         await real_start(self)
-        started.append(self)
-
-    @asynccontextmanager
-    async def lifespan(_):
-        yield AppContext(manager=BridgeManager(*fake))
+        engines.append(self._proc)
 
     monkeypatch.setattr(BridgeProcess, "start", start)
-    server = MCPServer("test", lifespan=lifespan)
-    tools_compare.register(server)
-    async with Client(server) as client:
-        call = asyncio.create_task(client.call_tool("compare_builds", {"source_a": "<a/>", "source_b": "<b/>"}))
+    compare = _compare_builds_tool(manager)
+
+    async def cancel_at_that_moment(scope: anyio.CancelScope) -> None:
         while not (log.exists() and log.read_text().split().count(moment) >= calls):
-            await asyncio.sleep(0.05)
-        await asyncio.sleep(0.3)
+            await anyio.sleep(0.05)
+        await anyio.sleep(0.3)
+        scope.cancel()  # unlike task.cancel(), it cancels again at every later await, as the server does
 
-        call.cancel()
-        await asyncio.sleep(1)
+    async with anyio.create_task_group() as watchers:
+        with anyio.CancelScope() as scope:
+            watchers.start_soon(cancel_at_that_moment, scope)
+            await compare("<a/>", "<b/>")
+    await anyio.sleep(0.5)
 
-        assert [proc.running for proc in started] == [False, False]
+    alive = [engine for engine in engines if engine.returncode is None]
+    for engine in alive:
+        engine.kill()
+    assert len(engines) == 2 and not alive

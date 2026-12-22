@@ -497,6 +497,20 @@ local function optional(value)
 	if value ~= json.null then return value end
 end
 
+-- A new gem as PoB's own UI creates it: without the enableGlobal flags a skill with a global
+-- effect (Essence Drain, Contagion) is never active.
+local function newGem(gemId, level, quality)
+	return {
+		nameSpec = "", gemId = gemId, level = level, quality = quality or 0,
+		enabled = true, enableGlobal1 = true, enableGlobal2 = true,
+	}
+end
+
+-- The skill PoB calculates for a group (nil when it has none).
+local function mainActiveSkill(group)
+	return group and group.displaySkillList and group.displaySkillList[group.mainActiveSkill or 1]
+end
+
 local function byName(a, b)
 	if a.name ~= b.name then return a.name < b.name end
 	return (a.gemId or a.raw) < (b.gemId or b.raw)
@@ -594,14 +608,14 @@ local function assumptions()
 	local penalty, stage = optionInUse("resistancePenalty")
 	local _, enemy = optionInUse("enemyIsBoss")
 	local group = build.skillsTab.socketGroupList[build.mainSocketGroup or 0]
-	local gem = group and activeGemOf(group)
+	local skill = mainActiveSkill(group)
 	return {
 		level = build.characterLevel,
 		levelAuto = build.characterLevelAutoMode and true or false,
 		resistancePenalty = penalty,
 		campaignStage = stage,
 		enemy = enemy,
-		mainSkill = gem and gem.gemData.name or json.null,
+		mainSkill = skill and skill.activeEffect.grantedEffect.name or json.null,
 	}
 end
 
@@ -1613,7 +1627,7 @@ methods.analyze_build = function(params)
 			if active and effect and effect.support and not present[gemData.name] and required <= level then
 				local ok, fits = pcall(calcLib.canGrantedEffectSupportActiveSkill, effect, active)
 				if ok and fits then
-					table.insert(group.gemList, { nameSpec = "", gemId = gemId, level = 1, quality = 0, enabled = true })
+					table.insert(group.gemList, newGem(gemId, 1))
 					local measured = pcall(function()
 						build.skillsTab:ProcessSocketGroup(group)
 						refreshBuild()
@@ -1718,16 +1732,42 @@ local function gemLevelFor(gemData)
 	return best
 end
 
-local function findGem(name)
+-- A gem by exact gemId, else by exact name, else by a partial name that fits one name only.
+-- Variants granted by uniques, items or the tree are reached by their gemId alone. When a
+-- support and a skill share a name, `support` says which one is meant.
+local function findGem(name, support)
+	if build.data.gems[name] then return name, build.data.gems[name] end
 	local wanted = tostring(name or ""):lower()
 	if wanted == "" then return end
-	local partial
+	local exact, partial = { }, { }
 	for gemId, gemData in pairs(build.data.gems) do
+		local effect = gemData.grantedEffect
 		local own = (gemData.name or ""):lower()
-		if own == wanted then return gemId, gemData end
-		if not partial and own:find(wanted, 1, true) then partial = { gemId, gemData } end
+		if effect and not effect.fromItem and not effect.fromTree and own:find(wanted, 1, true) then
+			local matches = own == wanted and exact or partial
+			matches[#matches + 1] = { gemId = gemId, name = gemData.name, support = effect.support and true or false }
+		end
 	end
-	if partial then return partial[1], partial[2] end
+	local matches = #exact > 0 and exact or partial
+	table.sort(matches, function(a, b)
+		if (a.support == support) ~= (b.support == support) then return a.support == support end
+		return byName(a, b)
+	end)
+	if #matches == 0 then return end
+	if #exact == 0 then
+		local names, seen = { }, { }
+		for _, match in ipairs(matches) do
+			if not seen[match.name] then
+				seen[match.name] = true
+				names[#names + 1] = match.name
+			end
+		end
+		if #names > 1 then
+			table.sort(names)
+			error("ambiguous gem " .. tostring(name) .. ": " .. table.concat(names, ", ", 1, math.min(#names, 5)), 0)
+		end
+	end
+	return matches[1].gemId, build.data.gems[matches[1].gemId]
 end
 
 local function findGroup(ref)
@@ -1740,17 +1780,27 @@ local function findGroup(ref)
 	end
 end
 
+-- By id, by the displayed name (before or after a choice) or by the name of an option of a
+-- choice node; in the last case the option is returned too.
 local function findNode(ref)
 	if tonumber(ref) then return build.spec.nodes[tonumber(ref)] end
 	local wanted = tostring(ref or ""):lower()
-	local found
-	for _, node in pairs(build.spec.nodes) do
-		if (node.dn or ""):lower() == wanted and not node.ascendancyName then
+	local found, chosen, chosenId
+	for id, node in pairs(build.spec.nodes) do
+		local treeNode = build.spec.tree.nodes[id] or node
+		if not node.ascendancyName
+			and ((node.dn or ""):lower() == wanted or (treeNode.dn or ""):lower() == wanted) then
 			if node.type == "Notable" or node.type == "Keystone" then return node end
 			found = found or node
 		end
+		for _, option in ipairs(choiceOptions(id)) do
+			if option.name:lower() == wanted and (not chosen or id < chosen.id) then
+				chosen, chosenId = node, option.effectId
+			end
+		end
 	end
-	return found
+	if found then return found end
+	return chosen, chosenId
 end
 
 -- Every skill group with an active gem: its DPS as the main skill, and (for the others) what
@@ -1826,9 +1876,7 @@ methods.compare_skills = function(params)
 		local effect = gemData.grantedEffect
 		local level = effect and not effect.support and not present[gemData.name] and gemLevelFor(gemData)
 		if level then
-			local group = { label = "", enabled = true, gemList = {
-				{ nameSpec = "", gemId = gemId, level = level, quality = 0, enabled = true },
-			} }
+			local group = { label = "", enabled = true, gemList = { newGem(gemId, level) } }
 			table.insert(list, group)
 			build.mainSocketGroup = #list
 			local ok = pcall(function()
@@ -1881,32 +1929,30 @@ methods.apply_change = function(params)
 	local kind = change.type
 	local spec = build.spec
 	if kind == "passive" or kind == "remove_passive" then
-		local node = findNode(change.node)
+		local node, namedOption = findNode(change.node)
 		if not node then error("unknown passive " .. tostring(change.node), 0) end
-		local name, chosen = node.dn, nil
+		local chosen
 		if kind == "passive" then
-			chosen = allocPassive(node, change.option)
+			chosen = allocPassive(node, optional(change.option) or namedOption)
 		else
 			if not node.alloc then error(node.dn .. " is not allocated", 0) end
 			spec:DeallocNode(node)
 			refreshBuild()
 		end
 		local points = pointsState()
-		return { applied = kind .. " " .. name, chosen = chosen, points = points, warning = budgetWarning(points) }
+		return { applied = kind .. " " .. node.dn, chosen = chosen, points = points, warning = budgetWarning(points) }
 	elseif kind == "support" or kind == "skill" then
-		local gemId, gemData = findGem(change.gem)
+		local gemId, gemData = findGem(change.gem, kind == "support")
 		if not gemId then error("unknown gem " .. tostring(change.gem), 0) end
 		local level = gemLevelFor(gemData) or 1
-		local instance = { nameSpec = "", gemId = gemId, level = level, quality = 0, enabled = true }
+		local instance = newGem(gemId, level)
 		local list = build.skillsTab.socketGroupList
 		if kind == "skill" then
 			local group = { label = "", enabled = true, gemList = { instance } }
 			for _, support in ipairs(change.supports or { }) do
-				local supportId, supportData = findGem(support)
+				local supportId, supportData = findGem(support, true)
 				if not supportId then error("unknown gem " .. tostring(support), 0) end
-				table.insert(group.gemList, {
-					nameSpec = "", gemId = supportId, level = gemLevelFor(supportData) or 1, quality = 0, enabled = true,
-				})
+				table.insert(group.gemList, newGem(supportId, gemLevelFor(supportData) or 1))
 			end
 			table.insert(list, group)
 			build.mainSocketGroup = #list
@@ -1933,7 +1979,25 @@ methods.apply_change = function(params)
 	elseif kind == "remove_skill" or kind == "main_skill" then
 		local group, index = findGroup(change.group)
 		if not group then error("unknown skill group " .. tostring(change.group), 0) end
-		if kind == "remove_skill" then group.enabled = false else build.mainSocketGroup = index end
+		if kind == "main_skill" then
+			build.mainSocketGroup = index
+		else
+			if index == build.mainSocketGroup then
+				local other
+				for otherIndex, otherGroup in ipairs(build.skillsTab.socketGroupList) do
+					local gem = activeGemOf(otherGroup)
+					if otherIndex ~= index and otherGroup.enabled ~= false and gem and gem.enabled ~= false then
+						other = otherIndex
+						break
+					end
+				end
+				if not other then
+					error("cannot remove the main skill: no other enabled group has an active skill", 0)
+				end
+				build.mainSocketGroup = other
+			end
+			group.enabled = false
+		end
 		refreshBuild()
 		return { applied = kind .. " " .. tostring(change.group) }
 	elseif kind == "item" then
@@ -2059,18 +2123,34 @@ methods.equip_item_raw = function(params)
 	if slotName and not itemsTab.slots[slotName] then
 		error("unknown slot " .. tostring(slotName), 0)
 	end
-	local validSlots = { }
+	-- A jewel socket counts only when its tree node is allocated, and a jewel goes only into one.
+	local function closedSocket(slot)
+		return slot.nodeId and not build.spec.allocNodes[slot.nodeId]
+	end
+	local function usable(slot)
+		if item.type == "Jewel" and not slot.nodeId then return false end
+		return not closedSocket(slot) and itemsTab:IsItemValidForSlot(item, slot.slotName)
+	end
+	local validSlots, emptySlot = { }, nil
+	local weaponSet = itemsTab.activeItemSet.weaponSet or 1
 	for _, slot in ipairs(itemsTab.orderedSlots) do
-		if itemsTab:IsItemValidForSlot(item, slot.slotName) then
+		if usable(slot) then
 			validSlots[#validSlots + 1] = slot.slotName
+			-- the swap weapon set does not count in the stats: never picked as "the empty slot"
+			local inactive = slot.weaponSet and slot.weaponSet ~= weaponSet
+			if not emptySlot and not inactive and (slot.selItemId or 0) == 0 then emptySlot = slot.slotName end
 		end
 	end
-	if slotName and not itemsTab:IsItemValidForSlot(item, slotName) then
+	if slotName and closedSocket(itemsTab.slots[slotName]) then
+		error(slotName .. " is an unallocated jewel socket; allocate its node first", 0)
+	end
+	if slotName and not usable(itemsTab.slots[slotName]) then
 		error(item.name .. " cannot go in " .. slotName .. "; valid slots: " .. table.concat(validSlots, ", "), 0)
 	end
-	slotName = slotName or validSlots[1]
+	slotName = slotName or emptySlot or validSlots[1]
 	if not slotName or not itemsTab.slots[slotName] then
-		error("no compatible slot found for this item; pass params.slot explicitly", 0)
+		error(item.type == "Jewel" and "no allocated jewel socket for this jewel; allocate one first"
+			or "no compatible slot found for this item; pass params.slot explicitly", 0)
 	end
 	itemsTab:AddItem(item, true)
 	itemsTab.slots[slotName]:SetSelItemId(item.id)
@@ -2184,14 +2264,11 @@ methods.add_gem = function(params)
 	if params.skillId and not build.data.skills[params.skillId] then
 		error("unknown skillId " .. tostring(params.skillId), 0)
 	end
-	local gemInstance = {
-		nameSpec = params.nameSpec or "",
-		gemId = params.gemId,
-		skillId = params.skillId,
-		level = params.level == nil and 1 or wholeNumber("level", params.level, 1),
-		quality = params.quality == nil and 0 or wholeNumber("quality", params.quality, 0),
-		enabled = true,
-	}
+	local gemInstance = newGem(params.gemId,
+		params.level == nil and 1 or wholeNumber("level", params.level, 1),
+		params.quality == nil and 0 or wholeNumber("quality", params.quality, 0))
+	gemInstance.nameSpec = params.nameSpec or ""
+	gemInstance.skillId = params.skillId
 	table.insert(group.gemList, gemInstance)
 	build.skillsTab:ProcessSocketGroup(group)
 	refreshBuild()
@@ -2301,6 +2378,13 @@ methods.get_config = function()
 			config[key] = value
 		end
 	end
+	local customMods = { }
+	for _, block in ipairs(activeConfigSet().customModsList or { }) do
+		if block.enabled ~= false and block.text and block.text ~= "" then
+			customMods[#customMods + 1] = block.text
+		end
+	end
+	if #customMods > 0 then config.customMods = table.concat(customMods, "\n") end
 	return { config = config }
 end
 

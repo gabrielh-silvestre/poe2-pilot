@@ -17,7 +17,7 @@ async def _save(**arguments):
 
 
 async def test_advice_is_saved_and_tied_to_the_latest_sheet(tmp_path, monkeypatch):
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     (tmp_path / "sheets").mkdir()
     (tmp_path / "sheets" / "20261214-145816-witch-20.json").write_text("{}")
     await _save(
@@ -35,7 +35,7 @@ async def test_advice_is_saved_and_tied_to_the_latest_sheet(tmp_path, monkeypatc
 
 
 async def test_advice_without_a_measured_gain_is_refused(tmp_path, monkeypatch):
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     with pytest.raises(ToolError, match="Retirer les minions"):
         await _save(
             summary="x",
@@ -48,10 +48,10 @@ async def test_advice_without_a_measured_gain_is_refused(tmp_path, monkeypatch):
 
 
 async def test_no_folder_or_no_advice_is_refused(tmp_path, monkeypatch):
-    monkeypatch.delenv("POB_MCP_BUILDS_DIR", raising=False)
+    monkeypatch.delenv("POB_MCP_DATA_DIR", raising=False)
     with pytest.raises(ToolError):
         await _save(summary="x", advice=[{"title": "abc", "gains": {"Life": 1}}])
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     with pytest.raises(ToolError):
         await _save(summary="x", advice=[])
 
@@ -87,7 +87,7 @@ async def test_unknown_allocated_or_unrefundable_passives_are_reported():
 
 
 async def test_calls_close_together_add_to_the_same_list(tmp_path, monkeypatch):
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     await _save(summary="Premier.", advice=[{"title": "Monter Spark", "gains": {"TotalDPS": 3}}])
     await _save(summary="Bilan complet.", advice=[{"title": "Prendre Melding", "gains": {"EnergyShield": 99}}])
     [saved] = (tmp_path / "advice").glob("*.json")

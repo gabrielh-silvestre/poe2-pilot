@@ -12,8 +12,8 @@ get stuck in a local optimum a wider search might escape.
 
 from __future__ import annotations
 
-import random
 from dataclasses import dataclass
+from itertools import zip_longest
 
 from ..bridge import BridgeProcess
 from .goals import make_scorer
@@ -35,15 +35,30 @@ class OptimizeResult:
     stopped_reason: str
 
 
+async def _affordable(bridge: BridgeProcess, moves: list[Move]) -> list[Move]:
+    """Drop the tree moves that cost more passive points than the build has left."""
+    points = (await bridge.call("get_tree_state"))["points"]
+    if points["available"] is None:
+        return moves
+    left = points["available"] - points["used"]
+    return [move for move in moves if move.cost <= left]
+
+
 async def _generate_candidates(bridge: BridgeProcess, scope: list[str], tree_search_radius: int) -> list[Move]:
-    candidates: list[Move] = []
+    groups: list[list[Move]] = []
     if "tree" in scope:
-        candidates += await generate_tree_moves(bridge, tree_search_radius)
+        groups.append(await _affordable(bridge, await generate_tree_moves(bridge, tree_search_radius)))
     if "gems" in scope:
-        candidates += await generate_gem_moves(bridge)
+        groups.append(await generate_gem_moves(bridge))
     if "items" in scope:
-        candidates += await generate_item_moves(bridge)
-    return candidates
+        groups.append(await generate_item_moves(bridge))
+
+    candidates = [move for group in groups for move in group]
+    if len(candidates) <= MAX_CANDIDATES_PER_ITERATION:
+        return candidates
+    # One move of each scope in turn, so that no scope is starved by the cap.
+    in_turns = [move for turn in zip_longest(*groups) for move in turn if move is not None]
+    return in_turns[:MAX_CANDIDATES_PER_ITERATION]
 
 
 async def optimize(
@@ -75,8 +90,6 @@ async def optimize(
         if not candidates:
             stopped_reason = "no candidate moves available for the requested scope"
             break
-        if len(candidates) > MAX_CANDIDATES_PER_ITERATION:
-            candidates = random.sample(candidates, MAX_CANDIDATES_PER_ITERATION)
 
         best_move: Move | None = None
         best_score = current_score
@@ -87,9 +100,10 @@ async def optimize(
                 stats = (await bridge.call("get_stats"))["stats"]
                 score = scorer(stats)
             except Exception:
+                if not bridge.running:
+                    raise
                 score = None
-            finally:
-                await bridge.restore(snapshot)
+            await bridge.restore(snapshot)
             if score is not None and score > best_score:
                 best_score = score
                 best_move = move

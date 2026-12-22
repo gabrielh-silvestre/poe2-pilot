@@ -24,6 +24,7 @@ class Move:
     label: str
     kind: str
     apply: ApplyFn
+    cost: int = 0
 
 
 async def generate_tree_moves(bridge: BridgeProcess, search_radius: int, limit: int = 40) -> list[Move]:
@@ -32,7 +33,7 @@ async def generate_tree_moves(bridge: BridgeProcess, search_radius: int, limit: 
     space is out of scope for this heuristic search."""
     moves: list[Move] = []
     for node_type in ("Notable", "Keystone"):
-        search = await bridge.call("search_tree", {"type": node_type, "limit": 400})
+        search = await bridge.call("search_tree", {"type": node_type, "limit": 400, "ascendancyName": False})
         for node in search["nodes"]:
             if node["allocated"]:
                 continue
@@ -45,8 +46,8 @@ async def generate_tree_moves(bridge: BridgeProcess, search_radius: int, limit: 
             async def apply(bridge: BridgeProcess, node_id: int = node_id) -> None:
                 await bridge.call("alloc_node", {"id": node_id})
 
-            moves.append(Move(label=label, kind="tree", apply=apply))
-    moves.sort(key=lambda m: m.label)
+            moves.append(Move(label=label, kind="tree", apply=apply, cost=cost))
+    moves.sort(key=lambda m: (m.cost, m.label))
     return moves[:limit]
 
 
@@ -63,6 +64,8 @@ async def generate_gem_moves(bridge: BridgeProcess, supports_per_group: int = 8)
         try:
             valid = await bridge.call("list_valid_supports", {"groupIndex": group_index})
         except Exception:
+            if not bridge.running:
+                raise
             continue
         candidates = valid.get("supports", [])[:supports_per_group]
         if not candidates:
@@ -96,7 +99,7 @@ async def generate_gem_moves(bridge: BridgeProcess, supports_per_group: int = 8)
                         apply=apply,
                     )
                 )
-    return moves
+    return sorted(moves, key=lambda m: m.label)
 
 
 async def generate_item_moves(bridge: BridgeProcess, candidates_per_slot: int = 12) -> list[Move]:
@@ -114,6 +117,8 @@ async def generate_item_moves(bridge: BridgeProcess, candidates_per_slot: int = 
         try:
             result = await bridge.call("list_uniques_for_slot", {"slot": slot_name, "limit": candidates_per_slot})
         except Exception:
+            if not bridge.running:
+                raise
             continue
         for candidate in result.get("items", []):
             if candidate["name"] == current_name:
@@ -125,4 +130,4 @@ async def generate_item_moves(bridge: BridgeProcess, candidates_per_slot: int = 
                 await bridge.call("equip_item_raw", {"text": raw, "slot": slot_name})
 
             moves.append(Move(label=f"Equip '{name}' in {slot_name}", kind="item", apply=apply))
-    return moves
+    return sorted(moves, key=lambda m: m.label)

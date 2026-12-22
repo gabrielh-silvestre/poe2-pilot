@@ -3,12 +3,13 @@ skills, config, and sanity checks."""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from mcp.server.mcpserver import Context, MCPServer
 
 from .app_context import get_manager
+from .bridge import BridgeProcess
+from .locate import data_dir
 from .importers import load_build as _load_build_impl
 from .sheets import refresh_tree_layout, save_sheet
 
@@ -26,12 +27,19 @@ KEY_STATS = frozenset(
 PoB's hundreds of output fields (get_stats returns any of them)."""
 
 
-def _in_builds_folder(source: str) -> bool:
-    builds = os.environ.get("POB_MCP_BUILDS_DIR")
-    if not builds or len(source) > 4096 or "\n" in source:
+async def key_stats(bridge: BridgeProcess) -> dict:
+    """The KEY_STATS subset of the current stats, with the assumptions behind them."""
+    result = await bridge.call("get_stats")
+    stats = {k: v for k, v in result["stats"].items() if k in KEY_STATS}
+    return {"stats": stats, "assumptions": result["assumptions"]}
+
+
+def _in_data_folder(source: str) -> bool:
+    folder = data_dir()
+    if folder is None or len(source) > 4096 or "\n" in source:
         return False
     try:
-        return Path(source.strip()).expanduser().resolve().is_relative_to(Path(builds).expanduser().resolve())
+        return Path(source.strip()).expanduser().resolve().is_relative_to(folder.resolve())
     except (OSError, ValueError):
         return False
 
@@ -46,27 +54,24 @@ def register(mcp: MCPServer) -> None:
         a local path to a .xml build file (or to a text file holding a code or link), or raw
         PoB build XML text. Returns the character and its key stats; get_stats gives the rest.
         """
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        await _load_build_impl(bridge, source, name)
-        stats = await bridge.call("get_stats")
-        character = await bridge.call("get_character")
-        key = {k: v for k, v in stats["stats"].items() if k in KEY_STATS}
-        origin = source.strip() if source.strip().lower().startswith("http") else "import"
-        # A file from the builds folder (an older export, a sheet's own build) is not a new
-        # build of the player's: re-reading it must not put an old build on top of the page.
-        if _in_builds_folder(source):
-            await refresh_tree_layout(bridge)
-        else:
-            await save_sheet(bridge, key, origin, name)
-        return {"loaded": True, "character": character, "stats": key}
+        async with get_manager(ctx).operation("change", needs_build=False) as bridge:
+            await _load_build_impl(bridge, source, name)
+            result = await key_stats(bridge)
+            character = await bridge.call("get_character")
+            origin = source.strip() if source.strip().lower().startswith("http") else "import"
+            # A file from the data folder (an older export, a sheet's own build) is not a new
+            # build of the player's: re-reading it must not put an old build on top of the page.
+            if _in_data_folder(source):
+                await refresh_tree_layout(bridge)
+            else:
+                await save_sheet(bridge, result["stats"], origin, name)
+            return {"loaded": True, "character": character, **result}
 
     @mcp.tool()
     async def new_build(ctx: Context, name: str | None = None) -> dict:
         """Start a brand new, blank build in the active session (default class, no items/skills)."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        return await bridge.call("new_build", {"name": name})
+        async with get_manager(ctx).operation("change", needs_build=False) as bridge:
+            return await bridge.call("new_build", {"name": name})
 
     @mcp.tool()
     async def get_stats(ctx: Context, fields: list[str] | None = None) -> dict:
@@ -76,59 +81,53 @@ def register(mcp: MCPServer) -> None:
         Pass `fields` (a list of stat keys) to get just those; omit it to get every scalar stat
         PoB computed. Call list_stat_keys first if you don't know which keys are available --
         exact key names vary by build (e.g. which DPS/EHP fields exist depends on skill/defence setup).
+        Returns `stats`, the `assumptions` they rest on (level, resistance penalty, enemy, main
+        skill) and `missingFields` (requested keys this build does not have).
         """
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        result = await bridge.call("get_stats", {"fields": fields} if fields else None)
-        return result["stats"]
+        async with get_manager(ctx).operation() as bridge:
+            return await bridge.call("get_stats", {"fields": fields} if fields else None)
 
     @mcp.tool()
     async def list_stat_keys(ctx: Context) -> list[str]:
         """List every scalar stat key available from get_stats for the currently loaded build."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        result = await bridge.call("list_stat_keys")
-        return result["keys"]
+        async with get_manager(ctx).operation() as bridge:
+            result = await bridge.call("list_stat_keys")
+            return result["keys"]
 
     @mcp.tool()
     async def get_character(ctx: Context) -> dict:
         """Get the loaded build's class, ascendancy, and level."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        return await bridge.call("get_character")
+        async with get_manager(ctx).operation() as bridge:
+            return await bridge.call("get_character")
 
     @mcp.tool()
     async def list_classes(ctx: Context) -> list[dict]:
         """List every class and its ascendancies (id + name), for use with select_class."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        result = await bridge.call("list_classes")
-        return result["classes"]
+        async with get_manager(ctx).operation(needs_build=False) as bridge:
+            result = await bridge.call("list_classes")
+            return result["classes"]
 
     @mcp.tool()
     async def get_tree_state(ctx: Context) -> dict:
         """Get the loaded build's allocated passive tree: class/ascendancy ids, total allocated
         node count, and the full list of allocated node ids. Use node_info to look up details for
         any specific node id."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        return await bridge.call("get_tree_state")
+        async with get_manager(ctx).operation() as bridge:
+            return await bridge.call("get_tree_state")
 
     @mcp.tool()
     async def node_info(ctx: Context, node_id: int) -> dict:
         """Get details for one passive tree node: name, type (Notable/Keystone/Mastery/Normal/
         ClassStart/AscendClassStart/Socket), its stat text, whether it's currently allocated, and
         its current pathing cost (points needed to allocate it from the current tree state)."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        return await bridge.call("node_info", {"id": node_id})
+        async with get_manager(ctx).operation() as bridge:
+            return await bridge.call("node_info", {"id": node_id})
 
     @mcp.tool()
     async def get_items(ctx: Context) -> dict:
         """List every equipment/jewel slot on the loaded build and what item (if any) is in it."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        return await bridge.call("list_slots")
+        async with get_manager(ctx).operation() as bridge:
+            return await bridge.call("list_slots")
 
     @mcp.tool()
     async def list_gems(
@@ -143,35 +142,31 @@ def register(mcp: MCPServer) -> None:
             omit for both.
         `limit`: maximum gems to return; the result is marked `truncated` if more matched.
         """
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        return await bridge.call("list_gems", {"query": query, "onlySupports": only_supports, "limit": limit})
+        async with get_manager(ctx).operation(needs_build=False) as bridge:
+            return await bridge.call("list_gems", {"query": query, "onlySupports": only_supports, "limit": limit})
 
     @mcp.tool()
     async def get_skills(ctx: Context) -> dict:
         """List the loaded build's skill/socket groups, each gem within them (name, level, quality,
         enabled), and which group is the main skill used for DPS calculations."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        return await bridge.call("get_skills")
+        async with get_manager(ctx).operation() as bridge:
+            return await bridge.call("get_skills")
 
     @mcp.tool()
     async def get_config(ctx: Context) -> dict:
         """Get the loaded build's current configuration option values (buffs, curses, enemy stats,
         map mods, and similar calculation assumptions)."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        result = await bridge.call("get_config")
-        return result["config"]
+        async with get_manager(ctx).operation() as bridge:
+            result = await bridge.call("get_config")
+            return result["config"]
 
     @mcp.tool()
     async def list_config_options(ctx: Context) -> list[dict]:
         """List every configuration option PoB supports (id, label, type, and valid values for
         list-type options), for use with set_config."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        result = await bridge.call("list_config_options")
-        return result["options"]
+        async with get_manager(ctx).operation(needs_build=False) as bridge:
+            result = await bridge.call("list_config_options")
+            return result["options"]
 
     @mcp.tool()
     async def sanity_check(ctx: Context) -> list[str]:
@@ -179,7 +174,6 @@ def register(mcp: MCPServer) -> None:
         life for the character's level, missing Chaos Inoculation coverage on a low-life-style build,
         etc.) and return a list of human-readable warnings. An empty list means no issues were found
         by these heuristics -- it is not a guarantee the build is fully sound."""
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
-        result = await bridge.call("sanity_check")
-        return result["warnings"]
+        async with get_manager(ctx).operation() as bridge:
+            result = await bridge.call("sanity_check")
+            return result["warnings"]

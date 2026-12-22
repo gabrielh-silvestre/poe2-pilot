@@ -22,7 +22,7 @@ def register(mcp: MCPServer) -> None:
 
         If no Builds folder can be found automatically, set the POB_MCP_BUILDS_DIR environment
         variable to point at one, or pass `directory` explicitly. Returned paths can be passed
-        straight to load_build.
+        straight to load_build. Newest first.
         """
         manager = get_manager(ctx)
         builds_dir = None
@@ -55,4 +55,5 @@ def register(mcp: MCPServer) -> None:
                     "modifiedAt": stat.st_mtime,
                 }
             )
+        builds.sort(key=lambda b: b["modifiedAt"], reverse=True)
         return {"directory": str(builds_dir), "builds": builds}

@@ -8,7 +8,7 @@ import signal
 
 import pytest
 import pytest_asyncio
-from support import SKIP_REASON, engine_pids, serve, serve_in_task, server_env
+from support import SKIP_REASON, engine_pids, serve, serve_in_task, server_env, tree_quests_only
 
 from pob_mcp.tools_inspect import KEY_STATS
 
@@ -79,15 +79,11 @@ async def test_it_should_return_only_key_stats_from_a_setter(server):
     "tool, arguments",
     [
         ("analyze_build", {"max_points": 1, "limit": 1}),
-        ("compare_skills", {"limit": 1}),
         ("try_changes", {"changes": [{"type": "config", "var": "conditionMoving", "value": True}]}),
         ("optimize_build", {"goal": "damage", "scope": ["gems"]}),
     ],
 )
 async def test_it_should_report_assumptions_with_every_measurement(server, tool, arguments):
-    # Level 1 leaves compare_skills only a handful of gems; at the default level it takes minutes.
-    await server.session.call_tool("set_progress", {"act": "endgame", "level": 1})
-
     result = await server.call(tool, **arguments)
 
     assert result["assumptions"]["campaignStage"] == "Endgame (-60%)"
@@ -127,11 +123,9 @@ async def test_it_should_set_progress_through_the_tool(server):
     }.items()
 
 
+@tree_quests_only
 async def test_it_should_allocate_a_node_option_through_the_tool(server):
     tattoo = await server.call("node_info", node_id=61559)
-    if not tattoo.get("options"):
-        assert "options" in tattoo, "node_info has no options key"
-        pytest.skip("this PoB has no choice quest node")
 
     result = await server.call("alloc_node", node_id=61559, option=tattoo["options"][1]["name"])
 

@@ -36,7 +36,7 @@ class _Bridge:
             self.layouts += 1
             return json.loads(json.dumps(LAYOUT))
         if method == "save_build_xml":
-            return {"xml": "<PathOfBuilding2/>"}
+            return {"xml": "<PathOfBuilding2/>", "name": "x"}
         assert method == "build_sheet"
         if self.error:
             raise self.error
@@ -44,7 +44,7 @@ class _Bridge:
 
 
 async def test_the_tree_layout_is_written_once_per_tree_version(tmp_path, monkeypatch):
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     with_tree = SHEET | {"tree": {"version": "1_0", "allocated": [{"id": 7, "set": None}]}}
     bridge = _Bridge(with_tree)
     await save_sheet(bridge, {}, "import")
@@ -77,7 +77,7 @@ SHEET = {
 
 
 async def test_items_and_gems_get_their_pictures(tmp_path, monkeypatch):
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     path = await save_sheet(_Bridge(json.loads(json.dumps(SHEET))), {}, "import")
     sheet = json.loads(open(path, encoding="utf-8").read())
     icons = [i["icon"] for i in sheet["equipment"]]
@@ -91,8 +91,8 @@ async def test_items_and_gems_get_their_pictures(tmp_path, monkeypatch):
     assert chain["icon"].endswith("/NewSupport/ChainSupportGem.webp")
 
 
-async def test_a_sheet_is_written_in_the_builds_folder(tmp_path, monkeypatch):
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+async def test_a_sheet_is_written_in_the_data_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     path = await save_sheet(_Bridge(SHEET), {"Life": 900}, "https://pobb.in/abc")
     sheet = json.loads(open(path, encoding="utf-8").read())
     assert path.startswith(str(tmp_path / "sheets")) and path.endswith("-infernalist-42.json")
@@ -102,7 +102,7 @@ async def test_a_sheet_is_written_in_the_builds_folder(tmp_path, monkeypatch):
 
 
 async def test_reloading_the_same_build_writes_no_new_sheet(tmp_path, monkeypatch):
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     first = await save_sheet(_Bridge(SHEET), {"Life": 900.5}, "import")
     again = await save_sheet(_Bridge(SHEET), {"Life": 900.5}, "https://pobb.in/abc")
     assert again == first and len(list((tmp_path / "sheets").glob("*.json"))) == 1
@@ -112,7 +112,16 @@ async def test_reloading_the_same_build_writes_no_new_sheet(tmp_path, monkeypatc
 
 
 async def test_no_folder_or_a_failure_never_breaks_loading(tmp_path, monkeypatch):
-    monkeypatch.delenv("POB_MCP_BUILDS_DIR", raising=False)
+    monkeypatch.delenv("POB_MCP_DATA_DIR", raising=False)
     assert await save_sheet(_Bridge(SHEET), {}, "import") is None
-    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+    monkeypatch.setenv("POB_MCP_DATA_DIR", str(tmp_path))
     assert await save_sheet(_Bridge(error=RuntimeError("lua")), {}, "import") is None
+
+
+async def test_it_should_write_nothing_in_the_player_s_builds_folder(tmp_path, monkeypatch):
+    monkeypatch.delenv("POB_MCP_DATA_DIR", raising=False)
+    monkeypatch.setenv("POB_MCP_BUILDS_DIR", str(tmp_path))
+
+    path = await save_sheet(_Bridge(SHEET), {}, "import")
+
+    assert path is None and list(tmp_path.iterdir()) == []

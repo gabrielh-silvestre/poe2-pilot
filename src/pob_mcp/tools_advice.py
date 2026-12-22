@@ -2,7 +2,7 @@
 
 After analysing a build, the model calls `save_advice` with its recommendations, each with
 the gain Path of Building measured (stat deltas), what it costs, and the passives it
-involves; they are written to `<POB_MCP_BUILDS_DIR>/advice/<time>.json`, tied to the latest
+involves; they are written to `<POB_MCP_DATA_DIR>/advice/<time>.json`, tied to the latest
 build sheet. A page can then list them, mark them done or declined, and highlight the
 suggested passives on the tree.
 
@@ -15,7 +15,6 @@ one to refund must be allocated.
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -25,6 +24,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from .app_context import get_manager
+from .locate import data_dir
 from .sheets import SHEETS_FOLDER
 
 ADVICE_FOLDER = "advice"
@@ -48,8 +48,8 @@ class Advice(BaseModel):
     drop_nodes: list[int] = Field(default_factory=list, description="Allocated passive node ids to refund.")
 
 
-def _latest_sheet(builds: Path) -> Path | None:
-    sheets = sorted((builds / SHEETS_FOLDER).glob("*.json"))
+def _latest_sheet(data: Path) -> Path | None:
+    sheets = sorted((data / SHEETS_FOLDER).glob("*.json"))
     return sheets[-1] if sheets else None
 
 
@@ -110,7 +110,7 @@ def register(mcp: MCPServer) -> None:
     @mcp.tool()
     async def save_advice(ctx: Context, summary: str, advice: list[Advice], new_list: bool = False) -> dict:
         """Save your recommendations for the build last loaded, so the user can see them on
-        their build page (needs POB_MCP_BUILDS_DIR). Call it once per analysis, with every
+        their build page (needs POB_MCP_DATA_DIR). Call it once per analysis, with every
         recommendation, best first: `summary` is two or three sentences on the build's state;
         each advice has a short title, the reason, the gains Path of Building measured when you
         tried the change (get_stats before/after; at least one positive delta, never an
@@ -118,9 +118,9 @@ def register(mcp: MCPServer) -> None:
         take (the path to them is added) or allocated ones to refund. Advice that is not
         measured is refused: measure it, or leave it out. Calls a few minutes apart for the
         same build add to the same list; `new_list=True` starts a fresh one."""
-        builds = os.environ.get("POB_MCP_BUILDS_DIR")
-        if not builds:
-            raise ToolError("POB_MCP_BUILDS_DIR is not set: there is nowhere to save advice.")
+        folder = data_dir()
+        if folder is None:
+            raise ToolError("POB_MCP_DATA_DIR is not set: there is nowhere to save advice.")
         if not advice:
             raise ToolError("advice is empty: give at least one recommendation.")
         missing = unmeasured(advice)
@@ -129,15 +129,15 @@ def register(mcp: MCPServer) -> None:
                 "No measured gain for: " + "; ".join(missing) + ". Try each change in Path of Building "
                 "(get_stats before and after) and put the deltas in `gains`, or leave it out: nothing was saved."
             )
-        folder = Path(builds).expanduser()
         sheet = _latest_sheet(folder)
         if any(a.take_nodes or a.drop_nodes for a in advice):
-            bridge = await get_manager(ctx).primary()
-            # Paths are computed on the build the page shows, not on a build left modified by tries.
-            if sheet is not None and sheet.with_suffix(".xml").is_file():
-                xml = sheet.with_suffix(".xml").read_text(encoding="utf-8")
-                await bridge.call("load_build_xml", {"xml": xml, "name": ""})
-            problems = await complete_paths(bridge, advice)
+            build = sheet.with_suffix(".xml") if sheet else None
+            has_build = build is not None and build.is_file()
+            async with get_manager(ctx).operation("trial", needs_build=not has_build) as bridge:
+                # Paths are computed on the build the page shows, not on whatever is loaded now.
+                if has_build:
+                    await bridge.call("load_build_xml", {"xml": build.read_text(encoding="utf-8"), "name": ""})
+                problems = await complete_paths(bridge, advice)
             if problems:
                 raise ToolError("Passives to fix (nothing was saved): " + "; ".join(problems))
         now = datetime.now(timezone.utc)

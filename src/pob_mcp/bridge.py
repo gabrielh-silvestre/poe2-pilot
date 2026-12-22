@@ -9,10 +9,12 @@ goal is better served by simple, race-free sequencing than by pipelining.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes.util
 import json
 import logging
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,9 @@ class BridgeError(ToolError):
     model reads the actual reason instead of a bare "Error executing tool"."""
 
 
+LOAD_FAILED = "could not load the build"  # the message of pob_bridge.lua's openBuild
+
+
 class BridgeProcess:
     def __init__(self, pob: PobInstall, luajit_path: str, zlib_path: str | None = None):
         self._pob = pob
@@ -60,14 +65,30 @@ class BridgeProcess:
         self._lock = asyncio.Lock()
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._killed = False
+        # Error the bridge sent without a request id (it could not boot).
+        self._fatal_error: str | None = None
 
     @property
     def running(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        return self._proc is not None and not self._killed and self._proc.returncode is None
+
+    def kill(self) -> None:
+        """Kill the process without waiting, so it also works inside a cancelled task."""
+        if self._proc is None:
+            return
+        self._killed = True
+        with contextlib.suppress(ProcessLookupError):
+            self._proc.kill()
 
     async def start(self) -> None:
         if self.running:
             return
+        if self._reader_task is not None:
+            # Let the old reader finish first, or it would fail the new process's requests.
+            await asyncio.wait({self._reader_task})
+        self._killed = False
+        self._fatal_error = None
         if not BRIDGE_LUA_PATH.is_file():
             raise BridgeError(f"bridge script not found at {BRIDGE_LUA_PATH}")
         env = dict(os.environ)
@@ -113,6 +134,9 @@ class BridgeProcess:
                     logger.warning("bridge stdout was not valid JSON, ignoring: %.300s", text)
                     continue
                 req_id = message.get("id")
+                if req_id is None and message.get("error"):
+                    self._fatal_error = message["error"].get("message")
+                    continue
                 future = self._pending.pop(req_id, None)
                 if future is None or future.done():
                     continue
@@ -124,9 +148,14 @@ class BridgeProcess:
             # A reader-side failure (e.g. a response line longer than STREAM_LIMIT) is not
             # the same thing as the process dying, and must not be reported as such.
             failure = exc
-            logger.exception("bridge reader loop failed (process may still be running)")
+            logger.exception("bridge reader loop failed")
         finally:
-            error_message = f"bridge reader failed: {failure}" if failure else "bridge process exited before responding"
+            # A process nobody reads from is useless: the next operation starts a new one.
+            self.kill()
+            if failure:
+                error_message = f"bridge reader failed: {failure}"
+            else:
+                error_message = self._fatal_error or "bridge process exited before responding"
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(BridgeError(error_message))
@@ -146,7 +175,9 @@ class BridgeProcess:
     async def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = DEFAULT_TIMEOUT) -> Any:
         async with self._lock:
             if not self.running:
-                await self.start()
+                if self._reader_task is not None:
+                    await asyncio.wait({self._reader_task})  # it may still be reading the boot error
+                raise BridgeError(self._fatal_error or "engine is not running")
             assert self._proc is not None and self._proc.stdin is not None
             self._next_id += 1
             req_id = self._next_id
@@ -159,16 +190,24 @@ class BridgeProcess:
             clean_params = {k: v for k, v in (params or {}).items() if v is not None}
             frame = json.dumps({"id": req_id, "method": method, "params": clean_params}) + "\n"
             try:
-                self._proc.stdin.write(frame.encode("utf-8"))
-                await self._proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError) as exc:
-                self._pending.pop(req_id, None)
-                raise BridgeError(f"bridge process is not accepting input: {exc}") from exc
-            try:
+                # A broken pipe means the process is gone: the reader fails the future with the reason.
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self._proc.stdin.write(frame.encode("utf-8"))
+                    await self._proc.stdin.drain()
                 return await asyncio.wait_for(future, timeout=timeout)
+            except BridgeError as exc:
+                if str(exc).startswith(LOAD_FAILED):
+                    self.kill()  # PoB stays broken after a failed load: the engine is not reused
+                raise
             except asyncio.TimeoutError as exc:
-                self._pending.pop(req_id, None)
+                self.kill()
                 raise BridgeError(f"timed out after {timeout}s waiting for '{method}'") from exc
+            except asyncio.CancelledError:
+                # The engine is still working on the request: its state can no longer be trusted.
+                self.kill()
+                raise
+            finally:
+                self._pending.pop(req_id, None)
 
     async def stop(self) -> None:
         if self._proc is None:
@@ -178,29 +217,33 @@ class BridgeProcess:
                 self._proc.stdin.close()
         except Exception:
             pass
-        for task in (self._reader_task, self._stderr_task):
-            if task is not None:
-                task.cancel()
         try:
             await asyncio.wait_for(self._proc.wait(), timeout=5)
         except asyncio.TimeoutError:
-            self._proc.kill()
+            self.kill()
             await self._proc.wait()
+        tasks = {task for task in (self._reader_task, self._stderr_task) if task is not None}
+        if tasks:
+            await asyncio.wait(tasks)
         self._proc = None
 
-    async def snapshot(self) -> str:
-        """Return the current build's full XML, for later restore()."""
+    async def snapshot(self) -> dict[str, str]:
+        """Return the current build's XML and name, for later restore()."""
         result = await self.call("save_build_xml")
-        return result["xml"]
+        return {"xml": result["xml"], "name": result.get("name", "")}
 
-    async def restore(self, xml_snapshot: str) -> None:
-        await self.call("load_build_xml", {"xml": xml_snapshot, "name": "snapshot-restore"})
+    async def restore(self, snapshot: dict[str, str]) -> None:
+        await self.call("load_build_xml", snapshot)
 
 
 class BridgeManager:
     """Owns the long-lived 'primary' session bridge and can spin up short-lived
     scratch bridges for operations that must not disturb the user's active
-    session (compare_builds, the optimizer's isolated trial evaluation)."""
+    session (compare_builds).
+
+    The primary bridge is reached only through operation(). The manager keeps a
+    checkpoint (the build after the last successful change) and reloads it
+    whenever the engine's state is lost or has to be discarded."""
 
     def __init__(self, pob: PobInstall, luajit_path: str, zlib_path: str | None = None):
         self._pob = pob
@@ -208,16 +251,62 @@ class BridgeManager:
         self._zlib_path = zlib_path
         self._primary: BridgeProcess | None = None
         self._scratch: list[BridgeProcess] = []
+        self._operation_lock = asyncio.Lock()
+        self._checkpoint: dict[str, str] | None = None
+        self._blank = False  # the engine is running without the checkpoint
 
     @property
     def pob(self) -> PobInstall:
         return self._pob
 
-    async def primary(self) -> BridgeProcess:
+    @contextlib.asynccontextmanager
+    async def operation(self, mode: str = "read", needs_build: bool = True) -> AsyncIterator[BridgeProcess]:
+        """Exclusive use of the primary bridge. mode "change": keep the result, or go back
+        on error; "trial": always go back; "read": neither."""
+        async with self._operation_lock:
+            if needs_build and self._checkpoint is None:
+                raise BridgeError("no build is loaded; call load_build or new_build first")
+            bridge = await self._ready_primary(needs_build)
+            succeeded = False
+            try:
+                yield bridge
+                if mode == "change":
+                    self._checkpoint = await bridge.snapshot()
+                    self._blank = False
+                succeeded = True
+            finally:
+                if mode == "trial" or (mode == "change" and not succeeded):
+                    await self._roll_back(bridge)
+
+    async def _ready_primary(self, needs_build: bool) -> BridgeProcess:
         if self._primary is None:
             self._primary = BridgeProcess(self._pob, self._luajit_path, self._zlib_path)
-            await self._primary.start()
-        return self._primary
+        bridge = self._primary
+        started = not bridge.running
+        if started:
+            await bridge.start()
+            self._blank = self._checkpoint is not None
+        if self._blank and (started or needs_build):
+            try:
+                await bridge.restore(self._checkpoint)
+                self._blank = False
+            except Exception as exc:
+                if needs_build:
+                    raise  # a blank engine must not pass for the loaded build
+                logger.warning("could not reload the last build, going on without it: %s", exc)
+                if not bridge.running:
+                    await bridge.start()
+        return bridge
+
+    async def _roll_back(self, bridge: BridgeProcess) -> None:
+        if not bridge.running or self._checkpoint is None:
+            return
+        try:
+            await bridge.restore(self._checkpoint)
+            self._blank = False
+        except Exception as exc:  # noqa: BLE001 - must not hide the operation's own error or result
+            logger.warning("could not reload the last build, restarting the engine: %s", exc)
+            bridge.kill()
 
     async def spawn_scratch(self) -> BridgeProcess:
         proc = BridgeProcess(self._pob, self._luajit_path, self._zlib_path)
@@ -228,6 +317,7 @@ class BridgeManager:
     async def release_scratch(self, proc: BridgeProcess) -> None:
         if proc in self._scratch:
             self._scratch.remove(proc)
+        proc.kill()  # nothing to save; killed first so a cancelled caller leaves no engine behind
         await proc.stop()
 
     async def close(self) -> None:

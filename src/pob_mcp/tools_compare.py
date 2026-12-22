@@ -6,6 +6,7 @@ from __future__ import annotations
 from mcp.server.mcpserver import Context, MCPServer
 
 from .app_context import get_manager
+from .bridge import BridgeProcess
 from .importers import load_build as _load_build_impl
 
 
@@ -20,16 +21,21 @@ def register(mcp: MCPServer) -> None:
         Returns each build's character summary plus a diff of every stat that differs between them
         (numeric stats include a `delta` = B - A). Pass `fields` to restrict the comparison to
         specific stat keys.
+        assumptionsDiffer is true when the two builds assume another campaign stage or enemy: say so,
+        since the diff then mixes that with the difference between the builds.
         """
         manager = get_manager(ctx)
-        bridge_a = await manager.spawn_scratch()
-        bridge_b = await manager.spawn_scratch()
+        bridges: list[BridgeProcess] = []
         try:
-            await _load_build_impl(bridge_a, source_a)
-            await _load_build_impl(bridge_b, source_b)
+            for source in (source_a, source_b):
+                bridges.append(await manager.spawn_scratch())
+                await _load_build_impl(bridges[-1], source)
+            bridge_a, bridge_b = bridges
             params = {"fields": fields} if fields else None
-            stats_a = (await bridge_a.call("get_stats", params))["stats"]
-            stats_b = (await bridge_b.call("get_stats", params))["stats"]
+            result_a = await bridge_a.call("get_stats", params)
+            result_b = await bridge_b.call("get_stats", params)
+            stats_a, stats_b = result_a["stats"], result_b["stats"]
+            assumptions_a, assumptions_b = result_a["assumptions"], result_b["assumptions"]
             character_a = await bridge_a.call("get_character")
             character_b = await bridge_b.call("get_character")
 
@@ -42,7 +48,17 @@ def register(mcp: MCPServer) -> None:
                 elif va != vb:
                     diff[key] = {"a": va, "b": vb}
 
-            return {"characterA": character_a, "characterB": character_b, "diff": diff}
+            return {
+                "characterA": character_a,
+                "characterB": character_b,
+                "diff": diff,
+                "assumptionsA": assumptions_a,
+                "assumptionsB": assumptions_b,
+                "assumptionsDiffer": any(assumptions_a[key] != assumptions_b[key] for key in ("campaignStage", "enemy")),
+            }
         finally:
-            await manager.release_scratch(bridge_a)
-            await manager.release_scratch(bridge_b)
+            # All killed before the first wait: a cancellation during a wait leaves no engine behind.
+            for bridge in bridges:
+                bridge.kill()
+            for bridge in bridges:
+                await manager.release_scratch(bridge)

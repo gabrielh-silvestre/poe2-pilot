@@ -27,6 +27,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+WSL_USERS_ROOT = Path("/mnt/c/Users")
+# Where Windows may put the Documents folder, relative to the user's home.
+DOCUMENTS_DIRS = ("Documents", "Documentos", "OneDrive/Documents", "OneDrive/Documentos")
+
+
 class PobNotFoundError(RuntimeError):
     pass
 
@@ -127,6 +132,38 @@ def locate_pob(
     )
 
 
+def data_dir() -> Path | None:
+    """POB_MCP_DATA_DIR, the only folder the server writes in on its own; None when unset."""
+    folder = os.environ.get("POB_MCP_DATA_DIR")
+    return Path(folder).expanduser() if folder else None
+
+
+def _windows_builds_dirs(home: Path) -> list[Path]:
+    return [home / documents / "Path of Building (PoE2)" / "Builds" for documents in DOCUMENTS_DIRS]
+
+
+def _wsl_builds_dirs() -> list[Path]:
+    """The Builds folder candidates of every Windows user, seen from WSL."""
+    if "microsoft" not in platform.release().lower():
+        return []
+    try:
+        users = list(WSL_USERS_ROOT.iterdir())
+    except OSError:
+        return []
+    return [path for user in users for path in _windows_builds_dirs(user)]
+
+
+def _newest_dir(candidates: list[Path]) -> Path | None:
+    found: list[tuple[float, Path]] = []
+    for path in candidates:
+        try:
+            if path.is_dir():
+                found.append((path.stat().st_mtime, path))
+        except OSError:  # e.g. another Windows user's folder
+            continue
+    return max(found)[1] if found else None
+
+
 def locate_builds_dir(pob: PobInstall, explicit: str | os.PathLike[str] | None = None) -> Path | None:
     """Best-effort resolution of the user's PoB Builds folder, for listing local builds.
 
@@ -138,11 +175,6 @@ def locate_builds_dir(pob: PobInstall, explicit: str | os.PathLike[str] | None =
     candidate = explicit or os.environ.get("POB_MCP_BUILDS_DIR")
     if candidate:
         p = Path(candidate).expanduser().resolve()
-        if not explicit and not p.exists():
-            try:  # the configured folder: created on first use, so listing works from day one
-                p.mkdir(parents=True)
-            except OSError:
-                return None
         return p if p.is_dir() else None
 
     for portable in (pob.src_dir / "Builds", pob.src_dir.parent / "Builds"):
@@ -150,20 +182,22 @@ def locate_builds_dir(pob: PobInstall, explicit: str | os.PathLike[str] | None =
             return portable
 
     system = platform.system()
+    home = Path.home()
+    names = ("Path of Building (PoE2)", "Path of Building")
+    newest_first: list[Path] = []
     guesses: list[Path] = []
     if system == "Windows":
-        for name in ("Path of Building (PoE2)", "Path of Building"):
-            guesses.append(Path.home() / "Documents" / name / "Builds")
+        newest_first = _windows_builds_dirs(home)
+        guesses = [home / "Documents" / name / "Builds" for name in names]
     elif system == "Darwin":
-        for name in ("Path of Building (PoE2)", "Path of Building"):
-            guesses.append(Path.home() / "Library" / "Application Support" / name / "Builds")
+        guesses = [home / "Library" / "Application Support" / name / "Builds" for name in names]
     else:
-        for name in ("Path of Building (PoE2)", "Path of Building"):
-            guesses.append(Path.home() / ".local" / "share" / name / "Builds")
-    for g in guesses:
-        if g.is_dir():
-            return g
-    return None
+        guesses = [home / ".local" / "share" / name / "Builds" for name in names]
+        if wsl := _wsl_builds_dirs():
+            newest_first = [*wsl, guesses[0]]
+    if newest := _newest_dir(newest_first):
+        return newest
+    return next((g for g in guesses if g.is_dir()), None)
 
 
 def locate_luajit(explicit: str | os.PathLike[str] | None = None) -> str:

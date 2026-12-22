@@ -27,8 +27,6 @@ def register(mcp: MCPServer) -> None:
         `main_tree_only`: if true (and ascendancy_name is not set), exclude all ascendancy nodes.
         `limit`: maximum nodes to return (default 200); result is marked `truncated` if hit.
         """
-        manager = get_manager(ctx)
-        bridge = await manager.primary()
         ascend_param: object
         if ascendancy_name:
             ascend_param = ascendancy_name
@@ -36,7 +34,8 @@ def register(mcp: MCPServer) -> None:
             ascend_param = False
         else:
             ascend_param = None
-        return await bridge.call(
-            "search_tree",
-            {"query": query, "type": node_type, "ascendancyName": ascend_param, "limit": limit},
-        )
+        async with get_manager(ctx).operation() as bridge:
+            return await bridge.call(
+                "search_tree",
+                {"query": query, "type": node_type, "ascendancyName": ascend_param, "limit": limit},
+            )

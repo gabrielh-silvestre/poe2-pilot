@@ -10,15 +10,15 @@ restores the build and returns the best candidates, ranked, with their measured 
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import BaseModel, Field
 
 from .app_context import get_manager
+from .bridge import BridgeError
+from .locate import data_dir
 
 ANALYSIS_TIMEOUT = 300.0
 TOP = 10
@@ -26,7 +26,7 @@ KEY_GAINS = (
     "CombinedDPS", "TotalDPS", "Life", "EnergyShield", "Mana", "Spirit", "TotalEHP", "Armour", "Evasion",
     "FireResist", "ColdResist", "LightningResist", "ChaosResist",
 )
-IDEAS_FOLDER = "pistes"
+IDEAS_FOLDER = "ideas"
 
 
 class Change(BaseModel):
@@ -43,6 +43,7 @@ class Change(BaseModel):
     slot: str | None = None
     var: str | None = Field(default=None, description="config: option id (see list_config_options).")
     value: bool | int | float | str | None = None
+    option: str | int | None = Field(default=None, description="passive: effect id or name, on a choice node.")
 
 
 def _delta(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
@@ -94,7 +95,6 @@ def summarise(raw: dict[str, Any]) -> dict[str, Any]:
     # Lineage supports are rare and costly: listed apart so they do not hide common ones.
     additions = [s for s in useful if not s.get("lineage")][:TOP]
     lineage = [s for s in useful if s.get("lineage")][:5]
-    quests = [q for q in raw.get("quests", []) if any(v > 0 for v in q["gains"].values())]
     return {
         "base": base,
         "dps_key": dps,
@@ -103,7 +103,8 @@ def summarise(raw: dict[str, Any]) -> dict[str, Any]:
         "main_skill_supports_now": skill.get("current", []),
         "main_skill_supports_to_add": additions,
         "lineage_supports_to_add": lineage,
-        "quest_rewards_not_counted": quests,
+        "quest_rewards_not_counted": raw.get("quests") or [],
+        "quest_rewards_error": raw.get("questsError"),
         "skills": raw.get("skills", []),
         "notes": (
             "Gains are PoB deltas from the build as it is. A passive's cost is the points of its "
@@ -111,7 +112,8 @@ def summarise(raw: dict[str, Any]) -> dict[str, Any]:
             "support is worth (its gains if removed, so negative). supports_to_add: a support added "
             "to the main skill -- with no free socket, it replaces the weakest current one: say so. "
             "lineage_supports_to_add: rare, costly lineage gems (price them before advising). "
-            "Quest rewards: set_config var to count them if the player has done the quest. "
+            "Quest rewards, if the player has done the quest: count one with set_config (entries with a "
+            "var, older PoB) or with alloc_node, its nodeId and option (entries with a nodeId, newer PoB). "
             "skills: each skill group's DPS if it were the main skill, and what the build loses "
             "without it (lossWithout: a curse, buff or aura shows there); noMeasurableEffect means "
             "PoB sees nothing it does -- a candidate to drop unless it is movement or utility."
@@ -129,29 +131,28 @@ def register(mcp: MCPServer) -> None:
         rewards the build does not count. The build is restored afterwards. Start every
         analysis with this rather than trying changes one by one; use the other tools only
         for what it does not cover (gear, other skills)."""
-        bridge = await get_manager(ctx).primary()
-        original = (await bridge.call("save_build_xml"))["xml"]
-        try:
+        async with get_manager(ctx).operation("trial") as bridge:
+            assumptions = (await bridge.call("get_stats"))["assumptions"]
             raw = await bridge.call(
                 "analyze_build", {"maxCost": max_points, "limit": limit}, timeout=ANALYSIS_TIMEOUT
             )
-        finally:
-            await bridge.call("load_build_xml", {"xml": original, "name": ""})
-        return summarise(raw)
+        return {**summarise(raw), "assumptions": assumptions}
 
     @mcp.tool()
     async def compare_skills(ctx: Context, limit: int = 15) -> dict:
         """Which other skills would hit harder: every active skill gem the character can use (at
         the highest level its level allows) is measured alone as the main skill, beside the
-        current main skill without its supports, so the comparison is fair. Takes about a
-        minute; the build is restored afterwards. Use it to suggest a new main skill or to say
-        the current one is the right choice."""
-        bridge = await get_manager(ctx).primary()
-        original = (await bridge.call("save_build_xml"))["xml"]
-        try:
-            return await bridge.call("compare_skills", {"limit": limit}, timeout=ANALYSIS_TIMEOUT)
-        finally:
-            await bridge.call("load_build_xml", {"xml": original, "name": ""})
+        current main skill without its supports, so the comparison is fair. Can take up to
+        four minutes; the build is restored afterwards. `complete` is true when all `total`
+        skills were measured; otherwise the time ran out after `measured` of them (those
+        sharing the most tags with the main skill go first), so do not treat the current
+        skill as the best one on that basis. Use it to suggest a new main skill or to say
+        the current one is the right choice. Each skill is measured on its default part only
+        (not its damage over time part, for a skill that has one)."""
+        async with get_manager(ctx).operation("trial") as bridge:
+            assumptions = (await bridge.call("get_stats"))["assumptions"]
+            result = await bridge.call("compare_skills", {"limit": limit}, timeout=ANALYSIS_TIMEOUT)
+        return {**result, "assumptions": assumptions}
 
     @mcp.tool()
     async def try_changes(ctx: Context, changes: list[Change]) -> dict:
@@ -159,36 +160,43 @@ def register(mcp: MCPServer) -> None:
         between and afterwards): allocate or refund a passive, add or swap a support, try a new
         skill (as the main skill, with its supports), drop a skill, equip an item, set a config
         option. Use it for ideas from guides or builds seen on the web, or anything
-        analyze_build does not cover. Results are also kept in POB_MCP_BUILDS_DIR/pistes/."""
-        bridge = await get_manager(ctx).primary()
-        original = (await bridge.call("save_build_xml"))["xml"]
-        base = (await bridge.call("get_stats", {"fields": list(KEY_GAINS)}))["stats"]
-        results = []
-        try:
+        analyze_build does not cover. Results are also kept in POB_MCP_DATA_DIR/ideas/."""
+        async with get_manager(ctx).operation("trial") as bridge:
+            original = await bridge.snapshot()
+            stats = await bridge.call("get_stats", {"fields": list(KEY_GAINS)})
+            base = stats["stats"]
+            results = []
             for change in changes:
                 wanted = change.model_dump(exclude_none=True, exclude={"label"})
                 entry: dict[str, Any] = {"label": change.label, "change": wanted}
+                results.append(entry)
+                if not bridge.running:
+                    entry["error"] = "not tried: engine stopped"
+                    continue
                 try:
                     applied = await bridge.call("apply_change", {"change": wanted})
                     after = (await bridge.call("get_stats", {"fields": list(KEY_GAINS)}))["stats"]
                     entry |= {"applied": applied.get("applied"), "gains": _delta(base, after)}
+                    entry |= {k: applied[k] for k in ("unrecognisedMods", "points", "warning") if k in applied}
                 except Exception as exc:  # noqa: BLE001 - one bad idea must not stop the others
                     entry["error"] = str(exc)
-                results.append(entry)
-                await bridge.call("load_build_xml", {"xml": original, "name": ""})
-        finally:
-            await bridge.call("load_build_xml", {"xml": original, "name": ""})
+                if bridge.running:
+                    try:
+                        await bridge.restore(original)
+                    except BridgeError:
+                        if bridge.running:
+                            raise  # the next idea would be measured on a modified build
         saved = _keep_ideas(base, results)
-        return {"base": base, "results": results, "savedTo": saved}
+        return {"base": base, "assumptions": stats["assumptions"], "results": results, "savedTo": saved}
 
 
 def _keep_ideas(base: dict[str, Any], results: list[dict[str, Any]]) -> str | None:
     """Tested ideas and their measured results, kept for later (and for a host page)."""
-    builds = os.environ.get("POB_MCP_BUILDS_DIR")
-    if not builds:
+    data = data_dir()
+    if data is None:
         return None
     now = datetime.now(timezone.utc)
-    target = Path(builds).expanduser() / IDEAS_FOLDER / f"{now:%Y%m%d-%H%M%S}.json"
+    target = data / IDEAS_FOLDER / f"{now:%Y%m%d-%H%M%S}.json"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = {"savedAt": now.isoformat(timespec="seconds"), "base": base, "results": results}

@@ -443,18 +443,256 @@ local function ensureBuildLoaded()
 	end
 end
 
-local function scalarOrNull(v)
-	local t = type(v)
-	if t == "number" or t == "string" or t == "boolean" then
-		return v
-	end
-	return json.null
-end
-
 local function isScalar(v)
 	local t = type(v)
 	return t == "number" or t == "string" or t == "boolean"
 end
+
+local function lines(list)
+	local out = json.array({ })
+	for _, line in ipairs(list or { }) do out[#out + 1] = line end
+	return out
+end
+
+local function activeGemOf(group)
+	for _, gem in ipairs(group.gemList or { }) do
+		local effect = gem.gemData and gem.gemData.grantedEffect
+		if effect and not effect.support then return gem end
+	end
+end
+
+local function requireGroup(groupIndex)
+	local group = build.skillsTab.socketGroupList[tonumber(groupIndex)]
+	if not group then error("unknown socket group index " .. tostring(groupIndex), 0) end
+	return group
+end
+
+-- An absent parameter and a JSON null mean the same.
+local function optional(value)
+	if value ~= json.null then return value end
+end
+
+local function byName(a, b)
+	if a.name ~= b.name then return a.name < b.name end
+	return (a.gemId or a.raw) < (b.gemId or b.raw)
+end
+
+local configOptions
+local function configOption(var)
+	if not configOptions then
+		configOptions = { }
+		for _, opt in ipairs(LoadModule("Modules/ConfigOptions")) do
+			if opt.var then configOptions[opt.var] = opt end
+		end
+	end
+	return configOptions[var]
+end
+
+local function configDefault(opt)
+	if opt.defaultState ~= nil then return opt.defaultState end
+	if opt.defaultIndex then return opt.list[opt.defaultIndex].val end
+end
+
+local function listEntry(opt, value)
+	for _, entry in ipairs(opt.list) do
+		if entry.val == value or (type(value) == "string" and tostring(entry.val) == value) then
+			return entry
+		end
+	end
+end
+
+local NUMERIC_TYPES = { count = true, integer = true, countAllowZero = true, float = true }
+
+-- The value to store, with the option's own type; raises when it does not fit.
+local function typedConfigValue(opt, value)
+	local expected
+	if opt.type == "check" then
+		if type(value) == "boolean" then return value end
+		expected = "a boolean"
+	elseif NUMERIC_TYPES[opt.type] then
+		if type(value) == "number" and (opt.type ~= "integer" or value % 1 == 0) then return value end
+		expected = opt.type == "integer" and "a whole number" or "a number"
+	elseif opt.type == "list" then
+		local entry = listEntry(opt, value)
+		if entry then return entry.val end
+		local accepted = { }
+		for _, e in ipairs(opt.list) do accepted[#accepted + 1] = tostring(e.val) end
+		expected = "one of " .. table.concat(accepted, ", ")
+	else
+		if type(value) == "string" then return value end
+		expected = "a string"
+	end
+	error("invalid value for " .. opt.var .. ": expected " .. expected, 0)
+end
+
+local function activeConfigSet()
+	return build.configTab.configSets[build.configTab.activeConfigSetId]
+end
+
+local function setConfigValue(var, value)
+	value = optional(value)
+	local configSet = activeConfigSet()
+	if var == "customMods" then
+		-- Not a ConfigOptions entry: PoB keeps it as a list of blocks of the config set.
+		if value ~= nil then value = typedConfigValue({ var = var, type = "text" }, value) end
+		if configSet.customModsList then
+			configSet.customModsList = { { title = "Default", enabled = true, text = value or "" } }
+			configSet.input.customMods = nil
+		else
+			configSet.input.customMods = value
+		end
+	else
+		local opt = configOption(var)
+		if not opt then error("unknown config option " .. tostring(var) .. "; see list_config_options", 0) end
+		if value == nil then
+			value = configDefault(opt)
+		else
+			value = typedConfigValue(opt, value)
+		end
+		configSet.input[var] = value
+	end
+	build.configTab:BuildModList()
+	refreshBuild()
+	return value
+end
+
+-- Value and label of a list option as PoB applies it (unset means the default).
+local function optionInUse(var)
+	local opt = configOption(var)
+	local value = activeConfigSet().input[var]
+	if value == nil then value = configDefault(opt) end
+	local entry = listEntry(opt, value)
+	return value, entry and entry.label or json.null
+end
+
+local function assumptions()
+	local penalty, stage = optionInUse("resistancePenalty")
+	local _, enemy = optionInUse("enemyIsBoss")
+	local group = build.skillsTab.socketGroupList[build.mainSocketGroup or 0]
+	local gem = group and activeGemOf(group)
+	return {
+		level = build.characterLevel,
+		levelAuto = build.characterLevelAutoMode and true or false,
+		resistancePenalty = penalty,
+		campaignStage = stage,
+		enemy = enemy,
+		mainSkill = gem and gem.gemData.name or json.null,
+	}
+end
+
+local function pointsState()
+	local used, _, _, _, set1, set2, set3 = build.spec:CountAllocNodes()
+	-- A weapon set point pays for a node in every set, so only the most used set costs points.
+	used = used - (set1 + set2 + (set3 or 0) - math.max(set1, set2, set3 or 0))
+	if build.characterLevelAutoMode then
+		return { used = used, available = json.null, overBudget = false, levelAuto = true }
+	end
+	local questPoints = 0
+	for _, act in ipairs(build.acts) do
+		if act.level <= build.characterLevel then questPoints = act.questPoints end
+	end
+	local available = build.characterLevel - 1 + questPoints + (build.calcsTab.mainOutput.ExtraPoints or 0)
+	return { used = used, available = available, overBudget = used > available, levelAuto = false }
+end
+
+local function budgetWarning(points)
+	if points.overBudget then
+		return string.format("over the passive point budget: %d used, %d available at level %d "
+			.. "(assumes the quest points of the acts reached were collected)",
+			points.used, points.available, build.characterLevel)
+	end
+end
+
+local function pathCost(node)
+	if node.isFreeAllocate then return 0 end
+	return node.path and #node.path or json.null
+end
+
+-- The choices of a "choice node" (quest rewards on PoB 0.27+), [] for any other node.
+local function choiceOptions(id)
+	local node = build.spec.tree.nodes[id]
+	local out = json.array({ })
+	if node and node.isMultipleChoiceVariant then
+		for _, option in ipairs(node.options) do
+			out[#out + 1] = { effectId = option.effectId, name = option.name, stats = lines(option.stats) }
+		end
+	end
+	return out
+end
+
+local function chosenOption(id)
+	local override = build.spec.hashOverrides[id]
+	for _, option in ipairs(choiceOptions(id)) do
+		if override and option.effectId == override.variantEffectId then return option end
+	end
+	return json.null
+end
+
+local function describeOptions(options)
+	local out = { }
+	for _, option in ipairs(options) do
+		out[#out + 1] = string.format("%s (%s: %s)", option.name, tostring(option.effectId), table.concat(option.stats, ", "))
+	end
+	return table.concat(out, "; ")
+end
+
+local function findOption(id, nodeName, wanted)
+	local options = choiceOptions(id)
+	if #options == 0 then error(nodeName .. " has no options", 0) end
+	local matches = { }
+	for _, option in ipairs(options) do
+		if option.effectId == tonumber(wanted) then return option end
+		if option.name:lower() == tostring(wanted):lower() then matches[#matches + 1] = option end
+	end
+	if #matches == 1 then return matches[1] end
+	if #matches > 1 then
+		error("ambiguous option " .. tostring(wanted) .. ", pass an effectId: " .. describeOptions(matches), 0)
+	end
+	error("unknown option " .. tostring(wanted) .. " for " .. nodeName .. "; options: " .. describeOptions(options), 0)
+end
+
+-- Allocates a node (or changes the variant of an allocated choice); every check runs
+-- before the spec changes. Returns the chosen option of a choice node.
+local function allocPassive(node, wanted)
+	local spec = build.spec
+	-- The live node's dn becomes the option name once a choice is made.
+	local name = (spec.tree.nodes[node.id] or node).dn
+	wanted = optional(wanted)
+	local option
+	if wanted ~= nil then option = findOption(node.id, name, wanted) end
+	if node.alloc then
+		local override = spec.hashOverrides[node.id]
+		if not option or (override and override.variantEffectId == option.effectId) then
+			error(name .. " is already allocated", 0)
+		end
+	else
+		if not node.path then error(name .. " cannot be reached from this build", 0) end
+		spec:AllocNode(node)
+		if not node.alloc then error(name .. " cannot be allocated", 0) end
+	end
+	if option then
+		spec:SwitchVariantNode(node.id, option.effectId)
+		spec:BuildAllDependsAndPaths()
+	end
+	refreshBuild()
+	if node.isMultipleChoiceVariant then return chosenOption(node.id) end
+end
+
+-- Quest rewards are data.questRewards up to PoB 0.25 and tree nodes from 0.27 on.
+-- Returns (rewards, nil), (nil, nodes), or nothing when this PoB has neither.
+local function questSource()
+	if data.questRewards then return data.questRewards end
+	local nodes = { }
+	for _, node in pairs(build.spec.tree.nodes) do
+		if node.isQuestReward then nodes[#nodes + 1] = node end
+	end
+	if #nodes > 0 then
+		table.sort(nodes, function(a, b) return a.id < b.id end)
+		return nil, nodes
+	end
+end
+
+local NO_QUESTS_ERROR = "this PoB version and tree expose no quest rewards"
 
 -- ===========================================================================
 -- RPC methods
@@ -481,12 +719,11 @@ methods.list_gems = function(params)
 		end
 		if include then
 			total = total + 1
-			if #out < limit then
-				out[#out + 1] = { gemId = gemId, name = gemData.name or gemId, isSupport = isSupport }
-			end
+			out[#out + 1] = { gemId = gemId, name = gemData.name or gemId, isSupport = isSupport }
 		end
 	end
-	table.sort(out, function(a, b) return (a.name or "") < (b.name or "") end)
+	table.sort(out, byName)
+	while #out > math.max(limit, 0) do table.remove(out) end
 	return { gems = out, total = total, truncated = (total > #out) }
 end
 
@@ -530,7 +767,7 @@ end
 
 methods.save_build_xml = function()
 	ensureBuildLoaded()
-	return { xml = build:SaveDB("code") }
+	return { xml = build:SaveDB("code"), name = build.buildName }
 end
 
 methods.save_build_code = function()
@@ -548,9 +785,14 @@ methods.get_stats = function(params)
 	ensureBuildLoaded()
 	local output = build.calcsTab.mainOutput
 	local stats = { }
+	local missingFields = json.array({ })
 	if params and params.fields then
 		for _, key in ipairs(params.fields) do
-			stats[key] = scalarOrNull(output[key])
+			if isScalar(output[key]) then
+				stats[key] = output[key]
+			else
+				missingFields[#missingFields + 1] = key
+			end
 		end
 	else
 		for key, value in pairs(output) do
@@ -559,7 +801,7 @@ methods.get_stats = function(params)
 			end
 		end
 	end
-	return { stats = stats }
+	return { stats = stats, assumptions = assumptions(), missingFields = missingFields }
 end
 
 methods.list_stat_keys = function()
@@ -579,6 +821,7 @@ methods.get_character = function()
 	local spec = build.spec
 	local result = {
 		level = build.characterLevel,
+		buildName = build.buildName,
 		classId = spec.curClassId,
 		ascendClassId = spec.curAscendClassId,
 		secondaryAscendClassId = spec.curSecondaryAscendClassId,
@@ -612,6 +855,7 @@ methods.get_tree_state = function()
 		-- node) so this always agrees with the length of allocatedNodes below.
 		allocatedNodeCount = #allocIds,
 		allocatedNodes = allocIds,
+		points = pointsState(),
 	}
 end
 
@@ -627,8 +871,9 @@ methods.node_info = function(params)
 		type = node.type,
 		stats = json.array(node.sd or { }),
 		allocated = node.alloc == true,
-		pathCost = node.path and #node.path or json.null,
+		pathCost = pathCost(node),
 		ascendancyName = node.ascendancyName or json.null,
+		options = choiceOptions(id),
 	}
 end
 
@@ -640,6 +885,7 @@ methods.search_tree = function(params)
 	local ascendFilter = params.ascendancyName -- nil = no filter; false/"" = main tree only; a name = just that ascendancy
 	local limit = tonumber(params.limit) or 200
 	local results = json.array({ })
+	local order = { } -- sort key: a free node may report cost 0 and still have no path
 	for id, node in pairs(build.spec.nodes) do
 		local include = true
 		if wantType and node.type ~= wantType then
@@ -675,15 +921,18 @@ methods.search_tree = function(params)
 				stats = json.array(node.sd or { }),
 				allocated = node.alloc == true,
 				ascendancyName = node.ascendancyName or json.null,
-				pathCost = node.path and #node.path or json.null,
+				pathCost = pathCost(node),
 			}
-			if #results >= limit then
-				break
-			end
+			order[id] = (node.alloc or node.path) and tonumber(results[#results].pathCost) or math.huge
 		end
 	end
-	table.sort(results, function(a, b) return a.id < b.id end)
-	return { nodes = results, truncated = (#results >= limit) }
+	table.sort(results, function(a, b)
+		if order[a.id] ~= order[b.id] then return order[a.id] < order[b.id] end
+		return a.id < b.id
+	end)
+	local total = #results
+	while #results > math.max(limit, 0) do table.remove(results) end
+	return { nodes = results, total = total, truncated = (total > #results) }
 end
 
 methods.alloc_node = function(params)
@@ -692,9 +941,9 @@ methods.alloc_node = function(params)
 	if not id then error("params.id (node id) is required", 0) end
 	local node = build.spec.nodes[id]
 	if not node then error("unknown node id " .. tostring(params.id), 0) end
-	build.spec:AllocNode(node)
-	refreshBuild()
-	return { ok = true }
+	local chosen = allocPassive(node, params.option)
+	local points = pointsState()
+	return { ok = true, chosen = chosen, points = points, warning = budgetWarning(points) }
 end
 
 methods.dealloc_node = function(params)
@@ -705,7 +954,7 @@ methods.dealloc_node = function(params)
 	if not node then error("unknown node id " .. tostring(params.id), 0) end
 	build.spec:DeallocNode(node)
 	refreshBuild()
-	return { ok = true }
+	return { ok = true, points = pointsState() }
 end
 
 methods.node_path_cost = function(params)
@@ -715,7 +964,7 @@ methods.node_path_cost = function(params)
 	local node = build.spec.nodes[id]
 	if not node then error("unknown node id " .. tostring(params.id), 0) end
 	return {
-		cost = node.path and #node.path or json.null,
+		cost = pathCost(node),
 		alreadyAllocated = node.alloc == true,
 	}
 end
@@ -748,6 +997,7 @@ methods.select_class = function(params)
 	-- back through the same tested load_build_xml path on any failure --
 	-- callers should never see a partially-applied class change.
 	local snapshot = build:SaveDB("select_class_snapshot")
+	local buildName = build.buildName
 	local ok, err = pcall(function()
 		if params.classId ~= nil then
 			local classId = tonumber(params.classId)
@@ -764,7 +1014,7 @@ methods.select_class = function(params)
 		end
 	end)
 	if not ok then
-		methods.load_build_xml({ xml = snapshot, name = "select_class_rollback" })
+		methods.load_build_xml({ xml = snapshot, name = buildName })
 		error("select_class failed and was rolled back: " .. tostring(err) .. " (use list_classes for valid ids)", 0)
 	end
 	refreshBuild()
@@ -860,9 +1110,11 @@ methods.delete_spec = function(params)
 	if not index then error("params.index is required", 0) end
 	if not build.treeTab.specList[index] then error("unknown spec index " .. tostring(params.index), 0) end
 	if #build.treeTab.specList <= 1 then error("cannot delete the only remaining tree spec", 0) end
+	local active = build.treeTab.activeSpec
 	table.remove(build.treeTab.specList, index)
-	if index == build.treeTab.activeSpec or build.treeTab.activeSpec > #build.treeTab.specList then
-		build.treeTab:SetActiveSpec(math.max(1, index - 1))
+	-- Removing at or before the active spec shifts it one position down.
+	if index <= active then
+		build.treeTab:SetActiveSpec(math.max(1, active - 1))
 	end
 	refreshBuild()
 	return { ok = true }
@@ -1000,11 +1252,12 @@ methods.build_sheet = function()
 			}
 		end
 	end
-	-- Quest rewards, act by act, and whether the build counts each one (its Configuration
-	-- tab: a box for a fixed reward, a choice for "one of"; passive points are not options).
-	local quests = json.array({ })
+	-- Quest rewards and whether the build counts each one: its Configuration tab (a box for a
+	-- fixed reward, a choice for "one of") or, from PoB 0.27 on, nodes of the passive tree.
+	local quests, questsError = json.array({ }), nil
 	local input = build.configTab and build.configTab.input or { }
-	for _, quest in ipairs(data.questRewards or { }) do
+	local rewards, questNodes = questSource()
+	for _, quest in ipairs(rewards or { }) do
 		local entry = {
 			act = quest.Act,
 			chapter = quest.Description,
@@ -1028,6 +1281,21 @@ methods.build_sheet = function()
 			end
 		end
 		quests[#quests + 1] = entry
+	end
+	for _, node in ipairs(questNodes or { }) do
+		quests[#quests + 1] = {
+			nodeId = node.id,
+			quest = node.dn,
+			reward = not node.isMultipleChoiceVariant and table.concat(node.stats or { }, ", ") or json.null,
+			options = choiceOptions(node.id),
+			points = 0,
+			taken = build.spec.allocNodes[node.id] ~= nil,
+			chosen = chosenOption(node.id),
+			act = json.null, chapter = json.null, area = json.null, areaLevel = json.null,
+		}
+	end
+	if not rewards and not questNodes then
+		quests, questsError = json.null, NO_QUESTS_ERROR
 	end
 	-- Allocated passives (layout: tree_layout, once per tree version). `set`: 1 or 2 for a
 	-- weapon set passive; name/stats only when the build changed the node (attribute choice).
@@ -1059,6 +1327,7 @@ methods.build_sheet = function()
 	end)
 	return {
 		character = methods.get_character(), equipment = equipment, skills = skills, quests = quests, tree = tree,
+		questsError = questsError,
 	}
 end
 
@@ -1236,12 +1505,6 @@ local function gains(before, after)
 	return delta
 end
 
-local function lines(list)
-	local out = json.array({ })
-	for _, line in ipairs(list or { }) do out[#out + 1] = line end
-	return out
-end
-
 methods.analyze_build = function(params)
 	ensureBuildLoaded()
 	params = params or { }
@@ -1254,7 +1517,8 @@ methods.analyze_build = function(params)
 	local candidates = { }
 	for _, node in pairs(spec.nodes) do
 		if not node.alloc and node.path and #node.path > 0 and #node.path <= maxCost
-			and (node.type == "Notable" or node.type == "Keystone") and not node.ascendancyName then
+			and (node.type == "Notable" or node.type == "Keystone") and not node.ascendancyName
+			and not node.isQuestReward then
 			candidates[#candidates + 1] = node
 		end
 	end
@@ -1332,10 +1596,11 @@ methods.analyze_build = function(params)
 		refreshBuild()
 	end
 
-	local quests = json.array({ })
+	local quests, questsError = json.array({ }), nil
 	local configTab = build.configTab
-	local input = configTab.configSets[configTab.activeConfigSetId].input
-	for _, quest in ipairs(data.questRewards or { }) do
+	local input = activeConfigSet().input
+	local rewards, questNodes = questSource()
+	for _, quest in ipairs(rewards or { }) do
 		if quest.useConfig ~= false then
 			local key = "quest" .. quest.Description .. quest.Area .. quest.Info
 			local was = input[key]
@@ -1355,10 +1620,35 @@ methods.analyze_build = function(params)
 			end
 		end
 	end
+	for _, questNode in ipairs(questNodes or { }) do
+		local node = spec.nodes[questNode.id]
+		if node and not node.alloc then
+			local options = choiceOptions(node.id)
+			for _, option in ipairs(#options > 0 and options or { json.null }) do
+				local before = { }
+				for id in pairs(spec.allocNodes) do before[id] = true end
+				pcall(function()
+					spec:AllocNode(node)
+					if option ~= json.null then spec:SwitchVariantNode(node.id, option.effectId) end
+				end)
+				refreshBuild()
+				quests[#quests + 1] = {
+					nodeId = node.id, quest = questNode.dn, option = option, gains = gains(base, snapshot()),
+				}
+				for id, allocated in pairs(spec.allocNodes) do
+					if not before[id] then spec:DeallocSingleNode(allocated) end
+				end
+				spec:BuildAllDependsAndPaths()
+			end
+		end
+	end
+	if not rewards and not questNodes then
+		quests, questsError = json.null, NO_QUESTS_ERROR
+	end
 	refreshBuild()
 
 	return {
-		base = base, passives = passives, quests = quests,
+		base = base, passives = passives, quests = quests, questsError = questsError,
 		mainSkill = { current = current, additions = additions },
 		skills = methods.skills_report(base),
 		candidatesBeyondLimit = math.max(0, #candidates - limit),
@@ -1370,13 +1660,6 @@ end
 local function dpsKey()
 	local output = build.calcsTab.mainOutput
 	return type(output.CombinedDPS) == "number" and "CombinedDPS" or "TotalDPS"
-end
-
-local function activeGemOf(group)
-	for _, gem in ipairs(group.gemList or { }) do
-		local effect = gem.gemData and gem.gemData.grantedEffect
-		if effect and not effect.support then return gem end
-	end
 end
 
 -- Highest level of a gem the character can use (its level requirement), or nil.
@@ -1553,16 +1836,16 @@ methods.apply_change = function(params)
 	if kind == "passive" or kind == "remove_passive" then
 		local node = findNode(change.node)
 		if not node then error("unknown passive " .. tostring(change.node), 0) end
+		local name, chosen = node.dn, nil
 		if kind == "passive" then
-			if node.alloc then error(node.dn .. " is already allocated", 0) end
-			if not node.path then error(node.dn .. " cannot be reached from this build", 0) end
-			spec:AllocNode(node)
+			chosen = allocPassive(node, change.option)
 		else
 			if not node.alloc then error(node.dn .. " is not allocated", 0) end
 			spec:DeallocNode(node)
+			refreshBuild()
 		end
-		refreshBuild()
-		return { applied = kind .. " " .. node.dn }
+		local points = pointsState()
+		return { applied = kind .. " " .. name, chosen = chosen, points = points, warning = budgetWarning(points) }
 	elseif kind == "support" or kind == "skill" then
 		local gemId, gemData = findGem(change.gem)
 		if not gemId then error("unknown gem " .. tostring(change.gem), 0) end
@@ -1607,13 +1890,13 @@ methods.apply_change = function(params)
 		refreshBuild()
 		return { applied = kind .. " " .. tostring(change.group) }
 	elseif kind == "item" then
-		methods.equip_item_raw({ text = change.text, slot = change.slot })
-		return { applied = "item" }
+		local equipped = methods.equip_item_raw({ text = change.text, slot = change.slot })
+		return {
+			applied = "item", slot = equipped.slot, itemName = equipped.itemName,
+			unrecognisedMods = equipped.unrecognisedMods,
+		}
 	elseif kind == "config" then
-		local configTab = build.configTab
-		configTab.configSets[configTab.activeConfigSetId].input[change.var] = change.value
-		configTab:BuildModList()
-		refreshBuild()
+		setConfigValue(change.var, change.value)
 		return { applied = "config " .. tostring(change.var) }
 	end
 	error("unknown change type " .. tostring(kind), 0)
@@ -1701,6 +1984,17 @@ methods.delete_item_set = function(params)
 	return { ok = true }
 end
 
+local function unrecognisedMods(item)
+	local out = json.array({ })
+	for _, modList in ipairs({ item.enchantModLines or { }, item.runeModLines or { },
+		item.implicitModLines or { }, item.explicitModLines or { } }) do
+		for _, modLine in ipairs(modList) do
+			if modLine.extra and item:CheckModLineVariant(modLine) then out[#out + 1] = modLine.line end
+		end
+	end
+	return out
+end
+
 methods.equip_item_raw = function(params)
 	ensureBuildLoaded()
 	if not params or not params.text then error("params.text (raw item text) is required", 0) end
@@ -1713,22 +2007,28 @@ methods.equip_item_raw = function(params)
 	if not parsed or type(item) ~= "table" or not item.base then
 		error("could not parse item text (unrecognised base type or format" .. why .. ")", 0)
 	end
-	build.itemsTab:AddItem(item, true)
-	local slotName = params.slot
-	if not slotName then
-		for _, slot in ipairs(build.itemsTab.orderedSlots) do
-			if build.itemsTab:IsItemValidForSlot(item, slot.slotName) then
-				slotName = slot.slotName
-				break
-			end
+	local itemsTab = build.itemsTab
+	local slotName = optional(params.slot)
+	if slotName and not itemsTab.slots[slotName] then
+		error("unknown slot " .. tostring(slotName), 0)
+	end
+	local validSlots = { }
+	for _, slot in ipairs(itemsTab.orderedSlots) do
+		if itemsTab:IsItemValidForSlot(item, slot.slotName) then
+			validSlots[#validSlots + 1] = slot.slotName
 		end
 	end
-	if not slotName or not build.itemsTab.slots[slotName] then
+	if slotName and not itemsTab:IsItemValidForSlot(item, slotName) then
+		error(item.name .. " cannot go in " .. slotName .. "; valid slots: " .. table.concat(validSlots, ", "), 0)
+	end
+	slotName = slotName or validSlots[1]
+	if not slotName or not itemsTab.slots[slotName] then
 		error("no compatible slot found for this item; pass params.slot explicitly", 0)
 	end
-	build.itemsTab.slots[slotName]:SetSelItemId(item.id)
+	itemsTab:AddItem(item, true)
+	itemsTab.slots[slotName]:SetSelItemId(item.id)
 	refreshBuild()
-	return { ok = true, itemId = item.id, slot = slotName, itemName = item.name }
+	return { ok = true, itemId = item.id, slot = slotName, itemName = item.name, unrecognisedMods = unrecognisedMods(item) }
 end
 
 methods.unequip_item = function(params)
@@ -1791,15 +2091,10 @@ methods.set_main_skill = function(params)
 	ensureBuildLoaded()
 	local index = tonumber(params and params.index)
 	if not index then error("params.index is required", 0) end
+	requireGroup(params.index)
 	build.mainSocketGroup = index
 	refreshBuild()
 	return { ok = true }
-end
-
-local function requireGroup(groupIndex)
-	local group = build.skillsTab.socketGroupList[tonumber(groupIndex)]
-	if not group then error("unknown socket group index " .. tostring(groupIndex), 0) end
-	return group
 end
 
 methods.set_gem = function(params)
@@ -1872,34 +2167,32 @@ methods.list_valid_supports = function(params)
 			end
 		end
 	end
+	table.sort(results, byName)
 	return { supports = results }
 end
 
--- Cache of slot -> matching bundled unique items, built lazily on first
--- request per slot (data.uniques doesn't change during a session, and
--- parsing every raw unique's item text is comparatively expensive).
-local uniqueSlotCache = { }
+-- Bundled unique items by primary slot, built on the first request (data.uniques does not
+-- change during a session, and parsing every raw item text is comparatively expensive).
+local uniquesBySlot
 local function getUniquesForSlot(slotName)
-	if uniqueSlotCache[slotName] then
-		return uniqueSlotCache[slotName]
-	end
-	local matches = { }
-	for _, list in pairs(data.uniques) do
-		for _, raw in ipairs(list) do
-			local ok = pcall(function()
-				local item = construct("Item", raw)
-				item:BuildAndParseRaw()
-				if item.base then
-					local ok2, primarySlot = pcall(function() return item:GetPrimarySlot() end)
-					if ok2 and primarySlot == slotName then
-						matches[#matches + 1] = { name = item.name, raw = raw }
+	if not uniquesBySlot then
+		uniquesBySlot = { }
+		for _, list in pairs(data.uniques) do
+			for _, raw in ipairs(list) do
+				pcall(function()
+					local item = construct("Item", raw)
+					item:BuildAndParseRaw()
+					if item.base then
+						local primarySlot = item:GetPrimarySlot()
+						uniquesBySlot[primarySlot] = uniquesBySlot[primarySlot] or { }
+						table.insert(uniquesBySlot[primarySlot], { name = item.name, raw = raw })
 					end
-				end
-			end)
+				end)
+			end
 		end
+		for _, matches in pairs(uniquesBySlot) do table.sort(matches, byName) end
 	end
-	uniqueSlotCache[slotName] = matches
-	return matches
+	return uniquesBySlot[slotName] or { }
 end
 
 methods.list_uniques_for_slot = function(params)
@@ -1949,16 +2242,49 @@ end
 methods.set_config = function(params)
 	ensureBuildLoaded()
 	if not params or not params.var then error("params.var is required", 0) end
-	local configTab = build.configTab
-	local input = configTab.configSets[configTab.activeConfigSetId].input
-	if params.value == nil or params.value == json.null then
-		input[params.var] = nil
+	local value = setConfigValue(params.var, params.value)
+	if value == nil then value = json.null end
+	return { ok = true, var = params.var, value = value }
+end
+
+methods.set_progress = function(params)
+	ensureBuildLoaded()
+	params = params or { }
+	local act = tostring(optional(params.act)):lower()
+	local number = tonumber(act)
+	local stage
+	if act == "endgame" then
+		stage = "Endgame"
+	elseif number and number % 1 == 0 and number >= 1 and number <= 6 then
+		stage = "Act " .. number
 	else
-		input[params.var] = params.value
+		error("invalid act " .. act .. "; expected 1 to 6 or \"endgame\"", 0)
 	end
-	configTab:BuildModList()
+	local level = optional(params.level)
+	if level ~= nil then
+		level = tonumber(level)
+		if not level or level % 1 ~= 0 or level < 1 or level > 100 then
+			error("invalid level " .. tostring(params.level) .. "; expected 1 to 100", 0)
+		end
+	end
+	local penalty
+	for _, entry in ipairs(configOption("resistancePenalty").list) do
+		if entry.label:sub(1, #stage) == stage then penalty = entry.val end
+	end
+	if penalty == nil then error("invalid act " .. act .. ": this PoB has no " .. stage .. " penalty", 0) end
+
+	local input = activeConfigSet().input
+	input.resistancePenalty = penalty
+	input.enemyIsBoss = params.boss == true and "Boss" or "None"
+	if level then
+		build.characterLevel = level
+		build.characterLevelAutoMode = false
+		build.controls.characterLevel:SetText(level)
+		build.controls.levelScalingButton.label = "Manual"
+	end
+	build.configTab:BuildModList()
 	refreshBuild()
-	return { ok = true }
+	return { ok = true, assumptions = assumptions() }
 end
 
 methods.sanity_check = function()
@@ -1968,13 +2294,19 @@ methods.sanity_check = function()
 	local function warn(fmt, ...)
 		warnings[#warnings + 1] = string.format(fmt, ...)
 	end
+	local _, stage = optionInUse("resistancePenalty")
+	stage = tostring(stage)
+	local campaign = stage:find("^Act ") ~= nil
 	for _, res in ipairs({ "FireResist", "ColdResist", "LightningResist" }) do
-		if output[res] and output[res] < 75 then
-			warn("%s is %.0f%%, below the 75%% cap", res, output[res])
+		local value = output[res]
+		if value and campaign and value < 0 then
+			warn("%s is %.0f%%, negative in %s", res, value, stage)
+		elseif value and not campaign and value < 75 then
+			warn("%s is %.0f%%, below the 75%% cap in %s", res, value, stage)
 		end
 	end
 	if output.ChaosResist and output.ChaosResist < 0 then
-		warn("ChaosResist is %.0f%%, negative", output.ChaosResist)
+		warn("ChaosResist is %.0f%%, negative in %s", output.ChaosResist, stage)
 	end
 	if output.Life and (build.characterLevel or 1) >= 30 and output.Life < 500 then
 		warn("Life is %.0f, which looks very low for character level %d", output.Life, build.characterLevel or 0)

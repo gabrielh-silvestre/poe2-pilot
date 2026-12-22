@@ -5,10 +5,17 @@ from __future__ import annotations
 import asyncio
 import os
 from contextlib import asynccontextmanager
+from functools import partial
+from types import SimpleNamespace
 
+import anyio
 import pytest
+from mcp import Client
+from mcp.server.mcpserver import MCPServer
 from support import server_env, serve, write_fake_engine
 
+from pob_mcp import tools_compare
+from pob_mcp.app_context import AppContext
 from pob_mcp.bridge import BridgeError, BridgeManager, BridgeProcess
 from pob_mcp.locate import locate_pob
 
@@ -185,6 +192,48 @@ async def test_it_should_work_on_the_last_checkpoint_after_an_interrupted_call(m
     assert await _state(manager) == {"xml": "<saved/>", "name": "mine"}
 
 
+@pytest.fixture
+async def poisoned(manager, monkeypatch):
+    """A manager whose checkpoint the restarted engine refuses to reload."""
+    monkeypatch.setenv("FAKE_ENGINE_REFUSE_XML", "<poison/>")
+    await _new_build(manager, "poison")
+    with pytest.raises(BridgeError):
+        async with manager.operation() as bridge:
+            await bridge.call("crash")
+    return manager
+
+
+@pytest.mark.parametrize(
+    "method, params", [("new_build", {"name": "fresh"}), ("load_build_xml", {"xml": "<other/>", "name": "other"})]
+)
+async def test_it_should_replace_a_checkpoint_that_cannot_be_reloaded(poisoned, method, params):
+    async with poisoned.operation(mode="change", needs_build=False) as bridge:
+        await bridge.call(method, params)
+
+    assert (await _state(poisoned))["name"] == params["name"]
+
+
+async def test_it_should_keep_refusing_build_work_after_an_engine_only_operation(poisoned):
+    async with poisoned.operation(needs_build=False) as bridge:
+        assert (await bridge.call("state"))["xml"] == "<blank/>"
+
+    with pytest.raises(BridgeError, match="checkpoint refused"):
+        await _state(poisoned)
+
+
+async def test_it_should_keep_the_old_checkpoint_when_the_replacement_fails(poisoned):
+    ran = False
+
+    with pytest.raises((RuntimeError, BridgeError)):
+        async with poisoned.operation(mode="change", needs_build=False):
+            ran = True
+            raise RuntimeError("boom")
+
+    assert ran
+    with pytest.raises(BridgeError, match="checkpoint refused"):
+        await _state(poisoned)
+
+
 def _fake_server(tmp_path, **env):
     source, engine = write_fake_engine(tmp_path)
     return serve(server_env(tmp_path, POB_MCP_SOURCE_DIR=str(source), POB_MCP_LUAJIT=str(engine), **env))
@@ -344,12 +393,6 @@ async def test_it_should_check_the_export_path_before_exporting_the_build(tmp_pa
 
 
 async def test_it_should_leave_no_engine_running_when_the_second_compared_build_fails(fake, monkeypatch):
-    from mcp import Client
-    from mcp.server.mcpserver import MCPServer
-
-    from pob_mcp import tools_compare
-    from pob_mcp.app_context import AppContext
-
     started = []
     real_start = BridgeProcess.start
 
@@ -371,3 +414,50 @@ async def test_it_should_leave_no_engine_running_when_the_second_compared_build_
 
         assert result.is_error
         assert not started[0].running
+
+
+def _compare_builds_tool(manager: BridgeManager):
+    """The compare_builds tool as a plain coroutine, so that the test owns its cancel scope."""
+    tools = {}
+    tools_compare.register(SimpleNamespace(tool=lambda: lambda fn: tools.setdefault(fn.__name__, fn)))
+    lifespan = SimpleNamespace(lifespan_context=AppContext(manager=manager))
+    return partial(tools["compare_builds"], SimpleNamespace(request_context=lifespan))
+
+
+@pytest.mark.parametrize(
+    "hang_on, moment, calls",
+    [("get_stats", "get_stats", 1), ("nothing", "get_character", 2)],
+    ids=["while-measuring", "while-releasing"],
+)
+async def test_it_should_leave_no_engine_running_when_a_comparison_is_cancelled(
+    manager, tmp_path, monkeypatch, hang_on, moment, calls
+):
+    log = tmp_path / "engine.log"
+    monkeypatch.setenv("FAKE_ENGINE_LOG", str(log))
+    monkeypatch.setenv("FAKE_ENGINE_HANG_ON", hang_on)
+    engines = []
+    real_start = BridgeProcess.start
+
+    async def start(self):
+        await real_start(self)
+        engines.append(self._proc)
+
+    monkeypatch.setattr(BridgeProcess, "start", start)
+    compare = _compare_builds_tool(manager)
+
+    async def cancel_at_that_moment(scope: anyio.CancelScope) -> None:
+        while not (log.exists() and log.read_text().split().count(moment) >= calls):
+            await anyio.sleep(0.05)
+        await anyio.sleep(0.3)
+        scope.cancel()  # unlike task.cancel(), it cancels again at every later await, as the server does
+
+    async with anyio.create_task_group() as watchers:
+        with anyio.CancelScope() as scope:
+            watchers.start_soon(cancel_at_that_moment, scope)
+            await compare("<a/>", "<b/>")
+    await anyio.sleep(0.5)
+
+    alive = [engine for engine in engines if engine.returncode is None]
+    for engine in alive:
+        engine.kill()
+    assert len(engines) == 2 and not alive

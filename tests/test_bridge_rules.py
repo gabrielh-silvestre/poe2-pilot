@@ -211,6 +211,256 @@ async def test_it_should_refuse_an_unknown_main_skill_group(bridge):
     assert (await bridge.call("get_character"))["mainSocketGroup"] == before
 
 
+async def _xml(bridge) -> str:
+    return (await bridge.call("save_build_xml"))["xml"]
+
+
+GEM = {"groupIndex": 1, "level": 20, "quality": 0}
+
+
+@pytest.mark.parametrize(
+    "method, params",
+    [
+        ("add_gem", GEM | {"gemId": "Metadata/Items/Gems/NoSuchGem"}),
+        ("add_gem", GEM | {"skillId": "NoSuchSkill"}),
+        ("add_gem", GEM),
+        ("add_gem", GEM | {"skillId": "FireballPlayer", "level": 0}),
+        ("set_gem", GEM | {"gemIndex": 1, "level": 1.5}),
+        ("set_gem", GEM | {"gemIndex": 1, "quality": -1}),
+        ("select_class", {"classId": 99}),
+        ("select_class", {"ascendClassId": 99}),
+        ("select_class", {"secondaryAscendClassId": 99}),
+        ("add_socket_group", {"slot": "Nose"}),
+    ],
+    ids=[
+        "unknown-gem", "unknown-skill", "no-gem", "level-0", "fractional-level", "negative-quality",
+        "unknown-class", "unknown-ascendancy", "unknown-secondary", "unknown-slot",
+    ],
+)
+async def test_it_should_refuse_bad_input_without_changing_the_build(bridge, method, params):
+    await _add_fireball(bridge)
+    # A reload rewrites parts of the XML once; a rollback by reload must compare equal.
+    await bridge.call("load_build_xml", await bridge.call("save_build_xml"))
+    before = await _xml(bridge)
+
+    await _fails(bridge, method, params)
+
+    assert await _xml(bridge) == before
+
+
+# Skills
+
+
+async def _witch(bridge) -> None:
+    classes = (await bridge.call("list_classes"))["classes"]
+    await bridge.call("select_class", {"classId": next(c["id"] for c in classes if c["name"] == "Witch")})
+    await bridge.call("set_progress", {"act": 2, "level": 40})
+
+
+async def _add_skill(bridge, name: str) -> int:
+    gems = (await bridge.call("list_gems", {"query": name, "onlySupports": False, "limit": 500}))["gems"]
+    index = (await bridge.call("add_socket_group", {"label": name}))["groupIndex"]
+    gem_id = next(g["gemId"] for g in gems if g["name"] == name)
+    await bridge.call("add_gem", {"groupIndex": index, "gemId": gem_id, "level": 10, "quality": 0})
+    return index
+
+
+@pytest.mark.parametrize("name", ["Essence Drain", "Contagion"])
+async def test_it_should_activate_a_skill_with_a_global_effect(bridge, name):
+    await _witch(bridge)
+
+    await _add_skill(bridge, name)
+
+    assert (await _stat(bridge, "ManaCost") or 0) > 0
+
+
+async def test_it_should_keep_a_global_effect_skill_active_after_saving_and_reloading(bridge):
+    await _witch(bridge)
+    unarmed = await _stat(bridge, "TotalDPS")
+    await _add_skill(bridge, "Essence Drain")
+
+    await bridge.call("load_build_xml", await bridge.call("save_build_xml"))
+
+    assert (await _stat(bridge, "ManaCost") or 0) > 0
+    assert await _stat(bridge, "TotalDPS") != unarmed
+
+
+async def test_it_should_refuse_a_partial_gem_name_that_matches_several(bridge):
+    before = await _xml(bridge)
+
+    error = await _fails(bridge, "apply_change", {"change": {"type": "skill", "gem": "ball"}})
+
+    assert "Fireball" in error or error.count(",") >= 2
+    assert await _xml(bridge) == before
+
+
+async def test_it_should_move_the_main_skill_when_its_group_is_removed(bridge):
+    await _add_skill(bridge, "Fireball")
+    await _add_skill(bridge, "Contagion")
+    await bridge.call("set_main_skill", {"index": 1})
+
+    await bridge.call("apply_change", {"change": {"type": "remove_skill", "group": 1}})
+
+    assert (await bridge.call("get_stats"))["assumptions"]["mainSkill"] == "Contagion"
+
+
+async def test_it_should_refuse_to_remove_the_only_active_skill(bridge):
+    await _add_skill(bridge, "Fireball")
+    before = await _xml(bridge)
+
+    await _fails(bridge, "apply_change", {"change": {"type": "remove_skill", "group": 1}})
+
+    assert await _xml(bridge) == before
+
+
+async def test_it_should_name_the_skill_pob_calculates_as_the_main_one(bridge):
+    index = await _add_skill(bridge, "Fireball")
+    gems = (await bridge.call("list_gems", {"query": "Spark", "onlySupports": False}))["gems"]
+    spark = next(g["gemId"] for g in gems if g["name"] == "Spark")
+    await bridge.call("add_gem", {"groupIndex": index, "gemId": spark, "level": 10, "quality": 0})
+    saved = await bridge.call("save_build_xml")
+    assert 'mainActiveSkill="1"' in saved["xml"]
+
+    await bridge.call("load_build_xml", saved | {"xml": saved["xml"].replace('mainActiveSkill="1"', 'mainActiveSkill="2"')})
+
+    assert (await bridge.call("get_stats"))["assumptions"]["mainSkill"] == "Spark"
+
+
+async def test_it_should_include_the_custom_mods_in_the_config(bridge):
+    await bridge.call("set_config", {"var": "customMods", "value": "+40 to maximum Life"})
+
+    assert (await _config(bridge))["customMods"] == "+40 to maximum Life"
+
+
+# Skill parts
+
+DOT = "Damage over Time"
+
+
+async def _essence_drain(bridge) -> None:
+    await _witch(bridge)
+    await _add_skill(bridge, "Essence Drain")
+
+
+async def _active_gem(bridge) -> dict:
+    [group] = (await bridge.call("get_skills"))["socketGroups"]
+    return group["gems"][0]
+
+
+async def test_it_should_list_the_parts_of_a_skill_and_the_chosen_one(bridge):
+    await _essence_drain(bridge)
+
+    gem = await _active_gem(bridge)
+
+    assert gem["parts"] == [{"index": 1, "label": "Projectile"}, {"index": 2, "label": DOT}]
+    assert gem["part"] == 1
+
+
+@pytest.mark.parametrize("part", [2, "damage over TIME"])
+async def test_it_should_choose_a_skill_part_by_index_or_label(bridge, part):
+    await _essence_drain(bridge)
+
+    await bridge.call("set_main_skill", {"index": 1, "part": part})
+
+    assert (await _active_gem(bridge))["part"] == 2
+
+
+@pytest.mark.parametrize("skill, part", [("Essence Drain", "Banana"), ("Essence Drain", 3), ("Contagion", 1)])
+async def test_it_should_refuse_a_part_the_skill_does_not_have(bridge, skill, part):
+    await _witch(bridge)
+    await _add_skill(bridge, skill)
+    await bridge.call("load_build_xml", await bridge.call("save_build_xml"))
+    before = await _xml(bridge)
+
+    await _fails(bridge, "set_main_skill", {"index": 1, "part": part})
+
+    assert await _xml(bridge) == before
+
+
+@pytest.mark.parametrize(
+    "skill, part, others", [("Essence Drain", "Projectile", [DOT]), ("Contagion", None, [])]
+)
+async def test_it_should_state_which_skill_part_the_numbers_cover(bridge, skill, part, others):
+    await _witch(bridge)
+    await _add_skill(bridge, skill)
+
+    assumptions = (await bridge.call("get_stats"))["assumptions"]
+
+    assert (assumptions["mainSkillPart"], assumptions["mainSkillOtherParts"]) == (part, others)
+
+
+@pytest.mark.parametrize("part, has_damage_over_time", [("Projectile", False), (DOT, True)])
+async def test_it_should_count_damage_over_time_only_for_that_part(bridge, part, has_damage_over_time):
+    await _essence_drain(bridge)
+
+    await bridge.call("set_main_skill", {"index": 1, "part": part})
+
+    assert ((await _stat(bridge, "TotalDotDPS") or 0) > 0) is has_damage_over_time
+
+
+async def test_it_should_keep_the_chosen_skill_part_after_saving_and_reloading(bridge):
+    await _essence_drain(bridge)
+    await bridge.call("set_main_skill", {"index": 1, "part": 2})
+
+    await bridge.call("load_build_xml", await bridge.call("save_build_xml"))
+
+    assert (await bridge.call("get_stats"))["assumptions"]["mainSkillPart"] == DOT
+
+
+# Item slots
+
+JEWEL = "Rarity: RARE\nTest Jewel\nRuby\n--------\n+10 to maximum Life\n"
+
+
+@pytest.mark.parametrize("path", ["equip_item_raw", "apply_change"])
+async def test_it_should_put_an_item_in_the_first_empty_slot_that_takes_it(bridge, path):
+    await bridge.call("equip_item_raw", {"text": RING})
+    params = {"text": RING} if path == "equip_item_raw" else {"change": {"type": "item", "text": RING}}
+
+    result = await bridge.call(path, params)
+
+    assert result["slot"] == "Ring 2"
+
+
+@pytest.mark.parametrize("slot", [None, "unallocated socket"])
+async def test_it_should_refuse_a_jewel_without_an_allocated_socket(bridge, slot):
+    params = {"text": JEWEL}
+    if slot:
+        slots = (await bridge.call("list_slots"))["slots"]
+        params["slot"] = next(s["slot"] for s in slots if s["slot"].startswith("Jewel"))
+    before = await _xml(bridge)
+
+    await _fails(bridge, "equip_item_raw", params)
+
+    assert await _xml(bridge) == before
+
+
+# Choice nodes by name
+
+
+@tree_quests_only
+@pytest.mark.parametrize("name", ["Tattoo of Tasalio", "Cold Tattoo of Tasalio"])
+async def test_it_should_find_a_choice_node_by_name_after_an_option_was_chosen(bridge, name):
+    await bridge.call("alloc_node", {"id": TATTOO_NODE, "option": INTELLIGENCE})
+    change = {"type": "remove_passive", "node": "Intelligence Tattoo of Tasalio" if name.startswith("Cold") else name}
+    if name.startswith("Cold"):
+        await bridge.call("alloc_node", {"id": TATTOO_NODE, "option": COLD})
+        change["node"] = name
+
+    await bridge.call("apply_change", {"change": change})
+
+    assert TATTOO_NODE not in await _allocated(bridge)
+
+
+@tree_quests_only
+async def test_it_should_describe_the_option_taken_in_the_applied_text(bridge):
+    change = {"type": "passive", "node": "Tattoo of Tasalio", "option": COLD}
+
+    result = await bridge.call("apply_change", {"change": change})
+
+    assert "Cold Tattoo of Tasalio" in result["applied"]
+
+
 # Quest rewards
 
 
